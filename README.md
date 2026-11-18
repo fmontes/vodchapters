@@ -1,0 +1,225 @@
+# vodchapters
+
+Adds chapters to recorded livestreams on YouTube. For each video it gets a transcript, asks Claude Code to pick the chapter points, checks them against YouTube's rules and the published video, and writes them into the video description without touching the rest of it.
+
+```
+CHAPTERS
+
+00:00 Welcome and guest introduction
+05:18 Why designers resist AI tools
+09:52 Automating design system documentation with an LLM
+1:07:36 How the guest built their site with Cursor
+```
+
+It is built to be run unattended by an agent or a scheduler: every run can report as JSON, exit codes say what kind of problem occurred, and nothing waits on a browser unless you ask it to.
+
+## How it works
+
+For each video, newest first:
+
+1. **Transcript.** If the stream went out through [Restream](https://restream.io), its transcript is downloaded from Restream's API. Otherwise the audio is downloaded with `yt-dlp` and transcribed on your machine with Whisper.
+2. **Chapters.** The transcript goes to the Claude Code CLI with the instructions in `CHAPTER_PROMPT.md`. The answer must match `chapter_schema.json` and pass YouTube's chapter rules: first chapter at 00:00, at least three chapters, ascending times, each at least 10 seconds.
+3. **Publish.** The chapters are checked against the length of the published video, then written as the last section of the description under a `CHAPTERS` heading. A later run replaces that section and leaves everything above it as it was.
+
+Every step saves its result, so a transcript is never fetched twice and an interrupted run continues where it stopped.
+
+## Requirements
+
+- A Mac for local transcription; mlx-whisper needs Apple silicon. The Restream path and publishing work anywhere Python does.
+- Python 3.9 or newer, and `ffmpeg` on `PATH`.
+- The [Claude Code](https://claude.com/claude-code) CLI, `claude`, installed and logged in.
+- A Google Cloud project with the YouTube Data API v3 enabled, for publishing.
+- [Deno](https://deno.com), for the token provider that audio downloads need.
+- One transcription engine for videos without a Restream transcript: MacWhisper's `mw` CLI, or mlx-whisper, which this project can install.
+
+## Install
+
+```bash
+git clone https://github.com/fmontes/vodchapters.git
+cd vodchapters
+python -m venv .venv
+.venv/bin/pip install -e .          # add '.[mlx]' to include mlx-whisper
+cp .env.example .env
+```
+
+This puts the `vodchapters` command in `.venv/bin`. Run it by path, `.venv/bin/vodchapters`, or as `.venv/bin/python -m vodchapters`. It works from any directory.
+
+YouTube requires Proof-of-Origin tokens for media downloads. Install the provider that creates them once:
+
+```bash
+mkdir -p vendor
+git clone --depth 1 --branch 1.3.2 \
+  https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git \
+  vendor/bgutil-ytdlp-pot-provider
+cd vendor/bgutil-ytdlp-pot-provider/server
+deno install --allow-scripts=npm:canvas --frozen
+cd ../../..
+```
+
+No YouTube account cookies or proxies are used for downloads.
+
+## Configure
+
+All settings live in `.env`; `.env.example` documents each one. Relative paths are relative to the project folder.
+
+### YouTube (required to publish)
+
+1. In Google Cloud, create an OAuth client of type "Desktop app" and download it as `client_secret.json` into the project folder.
+2. On the OAuth consent screen, set the publishing status to "In production". While it is "Testing", Google revokes the login every 7 days. You do not need to submit the app for verification to use it yourself.
+3. Set `YOUTUBE_CHANNEL_URL` to the channel's videos or streams page, and `YOUTUBE_CHANNEL_ID` to the channel that owns the videos.
+4. Run `.venv/bin/vodchapters --auth` and approve access in the browser. It saves `token.json` and confirms the account can edit that channel's videos.
+
+An API key is not enough: only OAuth can change a description.
+
+### Restream (optional)
+
+Create an application in Restream's developer portal with the scopes `stream.read` and `storage.read`, set `RESTREAM_CLIENT_ID`, `RESTREAM_CLIENT_SECRET` and `RESTREAM_REDIRECT_URI` in `.env`, then run:
+
+```bash
+.venv/bin/python -m vodchapters.restream --authorize
+```
+
+Without Restream every video uses the audio path.
+
+### Transcription engine
+
+| `TRANSCRIBER` | Engine | Notes |
+| --- | --- | --- |
+| `mw` (default) | MacWhisper's `mw` CLI | Uses the model selected in MacWhisper unless `TRANSCRIBER_MODEL` is set. |
+| `mlx` | mlx-whisper on the Apple GPU | Defaults to Whisper large-v3-turbo, a 1.6 GB download on first use. |
+
+On an M2 Max, mlx-whisper transcribed Spanish audio at about 38 times real time, roughly 2 minutes for a 75-minute video.
+
+## Use
+
+```bash
+vodchapters --dry-run             # make chapters for the next 5 videos, publish nothing
+vodchapters                       # process and publish the next 5 videos
+vodchapters --batch-size 3
+vodchapters --video VIDEO_ID      # one video
+vodchapters --retry-failed        # include videos that failed before
+vodchapters status                # counts, plus every video that is not completed
+```
+
+A dry run leaves the chapters in the data folder. Review or edit them there; the publishing run uses the saved file as it is.
+
+To redo a video that is already completed:
+
+```bash
+vodchapters --video VIDEO_ID --force
+```
+
+`--force` needs `--video` and reuses the saved transcript and chapters. To regenerate the chapters, delete that video's file in the data folder's `chapters/` first.
+
+### When the upload was trimmed
+
+Restream records the whole stream, including any countdown that is later cut from the upload. Chapters timed against the full recording would all land late, so before publishing the tool compares the video's length with the transcript's. A video more than 60 seconds shorter fails and nothing is published.
+
+Find out how much was cut, then move the saved chapters and publish:
+
+```bash
+vodchapters shift VIDEO_ID --seconds -309
+vodchapters --video VIDEO_ID
+```
+
+`shift` drops chapters that fell inside the cut, refuses to write a result that breaks YouTube's rules, and changes only local files. If the cut was at the end, the timestamps are still right; publish with `--skip-trim-check` instead. Dry runs do not contact YouTube, so they skip this check.
+
+### When Restream is still transcribing
+
+Restream needs some minutes after a stream to produce its transcript. Until then the video is reported as `waiting` and skipped; run again later. To transcribe the YouTube audio now instead, add `--audio-fallback`.
+
+## Running it from an agent or a script
+
+Add `--json` to get exactly one JSON document on stdout. Progress text goes to stderr.
+
+```json
+{
+  "ok": false,
+  "exit_code": 2,
+  "dry_run": false,
+  "processed": 1,
+  "completed": 0,
+  "ready": 0,
+  "waiting": 0,
+  "failed": 1,
+  "stopped": null,
+  "next_action": "Read each failed episode's error and next_action.",
+  "episodes": [
+    {
+      "video_id": "VIDEO_ID",
+      "title": "The video's title",
+      "status": "failed",
+      "stage": "publish",
+      "transcript_source": "restream",
+      "transcript_note": null,
+      "chapters_source": "cached",
+      "audio_downloaded": false,
+      "description_updated": false,
+      "error": "published video is 309s shorter than its transcript; ...",
+      "next_action": "Measure the real cut ..., then: ... shift VIDEO_ID --seconds -CUT ..."
+    }
+  ]
+}
+```
+
+Each episode has a `status` of `completed`, `ready` (chapters exist after a dry run), `waiting`, `failed` or `blocked`, the `stage` it reached (`transcript`, `chapters` or `publish`), and a `next_action` that says what to do, including the exact command.
+
+| Exit code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | Every selected video finished | Nothing |
+| 2 | A video failed, or the run could not start | Read `error` and `next_action` per episode |
+| 3 | The YouTube login is missing, expired or revoked | A person runs `vodchapters --auth` |
+| 4 | YouTube throttling or quota stopped the run, or Restream is still transcribing | Run again later; videos continue from where they stopped |
+
+Only `--auth` opens a browser. Any other run with a dead login exits with code 3 within a second.
+
+`status` and `shift` also take `--json`. `status` opens the database read-only.
+
+## Changing how chapters are written
+
+Edit `CHAPTER_PROMPT.md`. It holds the editorial rules: what counts as a chapter, title style, and what to skip. Keep the `{{TRANSCRIPT_PATH}}` and `{{EPISODE_TITLE}}` placeholders. The response shape and YouTube's rules are enforced separately by `chapter_schema.json` and the tool's own checks, so the prompt cannot break them.
+
+To keep your own version out of git, copy it to a file ending in `.local.md`, which is ignored, and point `CHAPTER_PROMPT_PATH` at it.
+
+`CLAUDE_MODEL`, `CLAUDE_EFFORT` and `CLAUDE_TIMEOUT_SECONDS` in `.env` control the Claude Code call.
+
+## Where things are kept
+
+Everything the tool saves is in one folder, `data/` by default and ignored by git. Set `CHAPTERS_DATA_DIR` to put it elsewhere. Copying that folder is how your videos' state moves to another machine.
+
+| Path | Contents |
+| --- | --- |
+| `transcripts/VIDEO_ID.json` | The transcript as segments with start and end in seconds. |
+| `transcripts/restream/` | Restream's original transcript files. |
+| `chapters/VIDEO_ID.json` | The chapters, plus `shift_seconds`, the offset `shift` has applied to them. |
+| `state.sqlite3` | One row per video: `pending`, `completed`, `failed` or `blocked`, the stage it reached, and the error. |
+| `restream_token.json` | The Restream login. |
+
+## Development
+
+```bash
+.venv/bin/pip install -e '.[test]'
+.venv/bin/python -m pytest
+```
+
+The tests use a temporary data folder and a fake YouTube client; they never contact YouTube or Restream.
+
+| Module | Responsibility |
+| --- | --- |
+| `cli.py` | Arguments, output, exit codes, and the `status` and `shift` commands. |
+| `pipeline.py` | Selecting videos and taking each one through transcript, chapters and publish. |
+| `transcripts.py` | Restream transcripts and the local Whisper engines. |
+| `chapters.py` | Chapter rules, generation through Claude Code, shifting and formatting. |
+| `youtube.py` | Channel listing and audio download with `yt-dlp`, and the YouTube Data API. |
+| `restream.py`, `auth.py` | Restream and Google logins. |
+| `state.py`, `settings.py` | The progress database, and paths, constants and shared errors. |
+
+## Limits
+
+- Local transcription runs only on a Mac. There is no hosted-API engine yet.
+- Audio downloads depend on `yt-dlp` keeping up with YouTube, and break from time to time when YouTube changes.
+- The trim check can tell that a video was shortened, not where. Finding the exact cut is manual.
+
+## License
+
+MIT. See `LICENSE`.

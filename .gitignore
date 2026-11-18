@@ -1,0 +1,13 @@
+# Episode data is never tracked here; CHAPTERS_DATA_DIR usually points outside the repo.
+data/
+.env
+# Your own chapter prompt, selected with CHAPTER_PROMPT_PATH.
+*.local.md
+client_secret.json
+client_secret_*.json
+token.json
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.venv*/
+vendor/bgutil-ytdlp-pot-provider/
