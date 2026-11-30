@@ -43,6 +43,16 @@ def request(url: str, *, token: str | None = None, data: bytes | None = None,
         raise RuntimeError(f"Restream returned HTTP {exc.code}: {detail}") from exc
 
 
+def open_stream(url: str, timeout: int = 600):
+    """Open an HTTPS URL for streaming reads, e.g. a presigned recording download.
+
+    Presigned URLs already carry their own signature, so no token is sent with them.
+    """
+    if not url.startswith("https://"):
+        raise RuntimeError("Refusing a non-HTTPS download URL")
+    return urllib.request.urlopen(urllib.request.Request(url), timeout=timeout)
+
+
 def save_token(payload: dict) -> None:
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=".restream-token-", dir=TOKEN_PATH.parent)

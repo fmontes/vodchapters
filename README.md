@@ -99,6 +99,8 @@ vodchapters --batch-size 3
 vodchapters --video VIDEO_ID      # one video
 vodchapters --retry-failed        # include videos that failed before
 vodchapters status                # counts, plus every video that is not completed
+vodchapters recordings --event-id EVENT_ID    # keep one Restream master before it expires
+vodchapters recordings --allowlist events.txt # keep every named event; safe for a cron
 ```
 
 A dry run leaves the chapters in the data folder. Review or edit them there; the publishing run uses the saved file as it is.
@@ -175,6 +177,32 @@ Only `--auth` opens a browser. Any other run with a dead login exits with code 3
 
 `status` and `shift` also take `--json`. `status` opens the database read-only.
 
+### Keeping masters before Restream deletes them
+
+Restream keeps an event's recordings for about 15 days and then removes them, so an episode's
+master has to be downloaded inside that window. `vodchapters recordings` does that from the same
+Restream grant the transcripts use: it lists finished events, asks for each event's audio
+recording, gets the official presigned download URL and saves the file.
+
+```bash
+vodchapters recordings --allowlist ocorres-events.txt --out /path/to/masters
+vodchapters recordings --event-id c6644a9a-5c6e-444a-9d66-c5e2b9bfcec3 --dry-run
+```
+
+- **Only named events are touched.** Pass `--event-id`, `--allowlist FILE` (one ID per line) or
+  `RESTREAM_RECORDINGS_EVENTS`. Without one of them the command exits 2 and makes no network
+  call, so a scheduler can never quietly pull an unrelated stream from the same account.
+- **Idempotent.** Masters and their SHA-256 are recorded in `recordings.json` inside `--out`;
+  a run that finds a file with the same size downloads nothing.
+- **Expiry-aware.** A recording whose `expiresAt` has passed is reported as `expired` and is not
+  fetched.
+- **Ingest handoff.** `--ingest-command "python ingest.py"` runs that command with the saved file
+  path appended; a failure is recorded in the ledger and reported, and the master stays saved.
+- Tokens and presigned URLs are never printed and never written to the ledger.
+
+To run it on a schedule, copy the line from `scripts/restream-recordings.cron` into `crontab -e`
+(every 8 hours is enough for a 15-day retention). Keep `--out` outside the repository.
+
 ## Changing how chapters are written
 
 Edit `CHAPTER_PROMPT.md`. It holds the editorial rules: what counts as a chapter, title style, and what to skip. Keep the `{{TRANSCRIPT_PATH}}` and `{{EPISODE_TITLE}}` placeholders. The response shape and YouTube's rules are enforced separately by `chapter_schema.json` and the tool's own checks, so the prompt cannot break them.
@@ -194,6 +222,7 @@ Everything the tool saves is in one folder, `data/` by default and ignored by gi
 | `chapters/VIDEO_ID.json` | The chapters, plus `shift_seconds`, the offset `shift` has applied to them. |
 | `state.sqlite3` | One row per video: `pending`, `completed`, `failed` or `blocked`, the stage it reached, and the error. |
 | `restream_token.json` | The Restream login. |
+| `recordings/` | Episode masters downloaded from Restream, plus `recordings.json` (path, size, SHA-256, expiry). |
 
 ## Development
 
@@ -211,6 +240,7 @@ The tests use a temporary data folder and a fake YouTube client; they never cont
 | `transcripts.py` | Restream transcripts and the local Whisper engines. |
 | `chapters.py` | Chapter rules, generation through Claude Code, shifting and formatting. |
 | `youtube.py` | Channel listing and audio download with `yt-dlp`, and the YouTube Data API. |
+| `recordings.py` | Polling Restream for episode masters before they expire. |
 | `restream.py`, `auth.py` | Restream and Google logins. |
 | `state.py`, `settings.py` | The progress database, and paths, constants and shared errors. |
 

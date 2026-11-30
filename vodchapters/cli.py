@@ -7,12 +7,13 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from . import pipeline, settings
+from . import pipeline, recordings, restream, settings
 from .chapters import chapter_block, read_chapters, shift_chapters, write_chapters
 from .pipeline import Options, RunResult
 from .settings import (COMMAND, EXIT_BLOCKED, EXIT_FAILED, EXIT_OK, EXIT_REAUTH, ReauthRequired,
@@ -222,7 +223,65 @@ def cmd_shift(argv: list[str]) -> int:
     return EXIT_OK
 
 
+def cmd_recordings(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="vodchapters recordings",
+        description="Download new Restream episode masters before Restream deletes them "
+                    "(about 15 days). Only events named here are ever acquired.")
+    parser.add_argument("--out", type=Path, default=settings.RECORDINGS_DIR,
+                        help="folder for the masters; point it outside the repository")
+    parser.add_argument("--event-id", action="append", default=[],
+                        help="Restream event ID to acquire; repeat for several")
+    parser.add_argument("--allowlist", type=Path,
+                        help="file with one permitted event ID per line; '#' starts a comment")
+    parser.add_argument("--ingest-command",
+                        help="command that receives each saved master as its last argument")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report what would be acquired without downloading")
+    parser.add_argument("--json", action="store_true", help="print one JSON report on stdout")
+    args = parser.parse_args(argv)
+
+    try:
+        event_ids = recordings.resolve_allowlist(args.event_id, args.allowlist)
+    except recordings.RecordingError as exc:
+        emit({"ok": False, "error": str(exc)}, args.json, [f"Nothing acquired: {exc}"])
+        return settings.EXIT_FAILED
+    ingest_command = shlex.split(args.ingest_command) if args.ingest_command else None
+    try:
+        token = restream.refresh_access_token()
+    except (RuntimeError, OSError) as exc:
+        emit({"ok": False, "error": str(exc)}, args.json,
+             [f"Restream login failed, nothing acquired: {exc}"])
+        return settings.EXIT_BLOCKED
+    try:
+        report = recordings.poll(out_dir=args.out, event_ids=event_ids, token=token,
+                                 ingest_command=ingest_command, dry_run=args.dry_run)
+    except (RuntimeError, OSError, ValueError) as exc:
+        emit({"ok": False, "error": str(exc)}, args.json,
+             [f"Acquisition failed, nothing else changed: {exc}"])
+        return settings.EXIT_BLOCKED
+
+    report["ok"] = not report["failed"]
+    lines = [f"Events checked: {len(event_ids)}; acquired: {len(report['acquired'])}; "
+             f"already saved: {len(report['present'])}; no recording: {len(report['no_recording'])}; "
+             f"expired: {len(report['expired'])}; not in history: {len(report['missing'])}; "
+             f"failed: {len(report['failed'])}"]
+    for entry in report["acquired"]:
+        if args.dry_run:
+            lines.append(f"would acquire {entry['event_id']} -> {entry['would_save']}")
+        else:
+            lines.append(f"{entry['event_id']}  {entry['bytes']} bytes  sha256 {entry['sha256']}  "
+                         f"{entry['path']}")
+    for failure in report["failed"]:
+        lines.append(f"{failure['event_id']}  failed: {failure['error']}")
+    lines.append(f"Masters: {report['out_dir']}")
+    emit(report, args.json, lines)
+    return settings.EXIT_OK if report["ok"] else settings.EXIT_FAILED
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["recordings"]:
+        return cmd_recordings(sys.argv[2:])
     if sys.argv[1:2] == ["status"]:
         return cmd_status(sys.argv[2:])
     if sys.argv[1:2] == ["shift"]:
