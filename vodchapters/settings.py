@@ -33,6 +33,8 @@ RESTREAM_TRANSCRIPTS_DIR = TRANSCRIPTS_DIR / "restream"
 CHAPTERS_DIR = DATA_DIR / "chapters"
 TEMP_DIR = DATA_DIR / "tmp"
 STATE_DB = DATA_DIR / "state.sqlite3"
+# Episode masters downloaded from Restream, kept outside git because they are large binaries.
+RECORDINGS_DIR = env_path("RESTREAM_RECORDINGS_DIR", DATA_DIR / "recordings")
 SCHEMA_PATH = ROOT / "chapter_schema.json"
 PROMPT_PATH = env_path("CHAPTER_PROMPT_PATH", ROOT / "CHAPTER_PROMPT.md")
 POT_PROVIDER_SERVER = env_path(

@@ -1,0 +1,9 @@
+# Poll Restream for finished episodes and keep each master before Restream deletes it.
+# Restream keeps recordings for about 15 days, so every 8 hours is frequent enough.
+#
+# This file is documentation, not an installer: copy the line you want into `crontab -e`.
+# --allowlist is required so only the podcast's own events are ever downloaded; write one
+# Restream event ID per line in that file. --ingest-command is optional and receives the
+# saved file as its last argument.
+
+17 */8 * * * cd /path/to/vodchapters && .venv/bin/python -m vodchapters recordings --allowlist /path/to/ocorres-events.txt --out /path/to/masters >> data/recordings-cron.log 2>&1
