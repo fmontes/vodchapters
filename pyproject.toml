@@ -24,6 +24,9 @@ vodchapters = "vodchapters.cli:main"
 # The data and vendor folders sit beside the package, so name it instead of auto-discovering.
 packages = ["vodchapters"]
 
+[tool.setuptools.package-data]
+vodchapters = ["restream_browser.cjs"]
+
 [project.optional-dependencies]
 test = ["pytest>=8.0"]
 # Local transcription on Apple silicon, for machines without MacWhisper (TRANSCRIBER=mlx).

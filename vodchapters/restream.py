@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Restream OAuth and transcript API helpers.
+"""Restream OAuth, transcripts and recording archive.
 
 Run `python -m vodchapters.restream` to check access, or add --authorize to grant it in a browser.
 """
 
 from __future__ import annotations
 
-import base64
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -33,14 +33,16 @@ def request(url: str, *, token: str | None = None, data: bytes | None = None,
         request_headers["Authorization"] = f"Bearer {token}"
     if not url.startswith("https://"):
         # urllib would also open file:// and other schemes; only Restream's HTTPS API is expected.
-        raise RuntimeError(f"Refusing a non-HTTPS Restream URL: {url[:60]}")
-    req = urllib.request.Request(url, data=data, headers=request_headers)
+        raise RuntimeError("Refusing a non-HTTPS Restream URL")
     try:
+        req = urllib.request.Request(url, data=data, headers=request_headers)
         with urllib.request.urlopen(req, timeout=30) as response:
             return response.read()
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
-        raise RuntimeError(f"Restream returned HTTP {exc.code}: {detail}") from exc
+        # Both the response body and the original exception can echo credentials.
+        raise RuntimeError(f"Restream returned HTTP {exc.code}") from None
+    except Exception:
+        raise RuntimeError("Restream request failed") from None
 
 
 def save_token(payload: dict) -> None:
@@ -172,13 +174,7 @@ def api_json(path: str, token: str) -> dict:
     return json.loads(request(f"{API_ROOT}{path}", token=token))
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--authorize", action="store_true")
-    args = parser.parse_args()
-    if args.authorize:
-        authorize()
-        return 0
+def check_transcripts() -> int:
     token = refresh_access_token()
     history = api_json("/v2/user/events/history?page=1&limit=25", token)
     events = [event for event in history.get("items", []) if event.get("status") == "finished"]
@@ -200,6 +196,33 @@ def main() -> int:
 
     print("No completed transcript was available among the latest finished events.")
     return 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--authorize", action="store_true")
+    commands = parser.add_subparsers(dest="command")
+    login = commands.add_parser("login", help="Sign into Restream Storage in Chromium")
+    acquire = commands.add_parser("acquire", help="Verify or restore event recordings and cameras")
+    for command in (login, acquire):
+        command.add_argument("--dest", type=Path, help="Archive directory")
+    acquire.add_argument("--event-id", required=True)
+    acquire.add_argument("--date")
+    acquire.add_argument("--slug")
+    acquire.add_argument("--plan", action="store_true", help="Preview offline without writing")
+    args = parser.parse_args(argv)
+    if args.authorize:
+        if args.command:
+            parser.error("--authorize must be used alone")
+        authorize()
+        return 0
+    if not args.command:
+        return check_transcripts()
+
+    from . import restream_archive
+    if args.command == "login":
+        return restream_archive.login(args.dest)
+    return restream_archive.acquire(args)
 
 
 if __name__ == "__main__":
