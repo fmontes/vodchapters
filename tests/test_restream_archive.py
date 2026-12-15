@@ -272,7 +272,7 @@ def test_fresh_event_is_resolved_before_the_camera_source(media, camera_source, 
 
 def test_camera_source_size_mismatch_preserves_manifest(media, camera_source, tmp_path):
     args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
-    camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][1]["fileSize"] = 6
+    camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][1]["fileSize"] = 4
     with pytest.raises(SystemExit, match="Incomplete download or SHA-256 mismatch"):
         archive.acquire(args, camera_source=camera_source)
     assert all(not entry["split_camera_tracks"] for entry in archive.load_manifest(tmp_path / "masters.json")["masters"])
@@ -511,7 +511,7 @@ def test_reject_invalid_resume(partial, monkeypatch, span, etag):
     assert part.read_bytes() == b"abc" and state.exists() and not path.exists()
 
 
-@pytest.mark.parametrize("kwargs", [{"expected": "0" * 64}, {"expected_size": 100}])
+@pytest.mark.parametrize("kwargs", [{"expected": "0" * 64}, {"expected_size": 4}])
 def test_no_commit_on_mismatch(partial, monkeypatch, kwargs):
     path, part, state = partial
     monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=response(b"media")))
@@ -545,12 +545,33 @@ def test_download_without_length_requires_expected_size(tmp_path, monkeypatch):
     assert not path.exists()
 
 
-def test_download_without_length_rejects_size_mismatch(tmp_path, monkeypatch):
+def test_download_without_length_accepts_overestimated_expected_size(tmp_path, monkeypatch):
+    path = tmp_path / "camera.mkv"
+    body = b"media"
+    sha = hashlib.sha256(body).hexdigest()
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=lengthless_response(body)))
+    monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
+    info = archive.download(URL, path, expected=sha, expected_size=len(body) + 1423)
+    assert path.read_bytes() == body
+    assert info["bytes"] == len(body) and info["sha256"] == sha
+    assert not path.with_name("camera.mkv.part.json").exists()
+
+
+def test_download_without_length_rejects_underestimated_size(tmp_path, monkeypatch):
     path = tmp_path / "camera.mkv"
     monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=lengthless_response(b"media")))
     monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
     with pytest.raises(SystemExit, match="Incomplete download or SHA-256 mismatch"):
-        archive.download(URL, path, expected_size=6)
+        archive.download(URL, path, expected_size=4)
+    assert not path.exists()
+
+
+def test_download_without_length_still_requires_expected_sha256(tmp_path, monkeypatch):
+    path = tmp_path / "camera.mkv"
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=lengthless_response(b"media")))
+    monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
+    with pytest.raises(SystemExit, match="Incomplete download or SHA-256 mismatch"):
+        archive.download(URL, path, expected="0" * 64, expected_size=len(b"media") + 1423)
     assert not path.exists()
 
 

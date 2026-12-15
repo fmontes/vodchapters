@@ -123,6 +123,7 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=180) as r:
             etag = r.headers.get("ETag")
+            exact_size = True
             if r.status == 206:
                 match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
                 if (not match or "Range" not in headers or etag != old["etag"]
@@ -133,19 +134,27 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
                 digest, mode = file_digest(part), "ab"
             elif r.status == 200:
                 content_length = r.headers.get("Content-Length")
-                # The split-camera download endpoint omits Content-Length; the
-                # metadata fileSize is then the expected total to verify.
-                total = int(content_length) if content_length else (expected_size or 0)
+                if content_length:
+                    total = int(content_length)
+                elif expected_size:
+                    # The split-camera download endpoint omits Content-Length and its
+                    # metadata fileSize is an over-estimate (live: 1,156,064,359 vs
+                    # 1,156,062,936 bytes served), so treat it as an upper bound, not an
+                    # exact total. Do not tighten this back to an equality check.
+                    total = expected_size
+                    exact_size = False
+                else:
+                    total = 0
                 digest, mode = hashlib.sha256(), "wb"
             else:
                 sys.exit(f"Unexpected Restream status {r.status} for {path.name}")
             if total <= 0:
                 sys.exit(f"Missing Restream download length for {path.name}")
             with part.open(mode) as f:
-                if etag:
+                if etag and exact_size:
                     save(state, dict(etag=etag, total=total))
                 else:
-                    # No ETag means no resume support: never persist an offset.
+                    # No ETag or no exact total means no resume support: never persist an offset.
                     state.unlink(missing_ok=True)
                 while chunk := r.read(1024 * 1024):
                     f.write(chunk)
@@ -155,10 +164,13 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
     except Exception:
         raise SystemExit(f"Interrupted download of {path.name}. Re-run acquire to resume.") from None
     sha = digest.hexdigest()
-    if (part.stat().st_size != total or (expected_size is not None and expected_size != total)
-            or (expected is not None and expected != sha) or sha != file_digest(part).hexdigest()):
+    actual = part.stat().st_size
+    size_mismatch = ((exact_size and actual != total)
+                     or actual <= 0 or (expected_size is not None and actual > expected_size))
+    if (size_mismatch or (expected is not None and expected != sha)
+            or sha != file_digest(part).hexdigest()):
         sys.exit(f"Incomplete download or SHA-256 mismatch for {path.name}")
-    info = dict(bytes=total, sha256=sha, probe=probe(part, audio))
+    info = dict(bytes=actual, sha256=sha, probe=probe(part, audio))
     try:
         os.link(part, path)
     except OSError as exc:
