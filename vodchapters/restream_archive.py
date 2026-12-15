@@ -181,45 +181,10 @@ def role(entry):
         return "audio"
 
 
-def _browser(dest, event="", title=""):
-    profile = dest / ".restream-browser"
-    if event and not profile.is_dir():
-        return []
-    command = ["node", Path(__file__).with_name("restream_browser.cjs"), profile, event, title]
-    try:
-        profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-        profile.chmod(0o700)
-        # Drain concurrently so a large list cannot block the child. Signed links
-        # never cross stdout/stderr, even if Playwright logs a failed request.
-        read, write = os.pipe()
-        with os.fdopen(read, "rb") as reader, os.fdopen(write, "wb") as writer:
-            with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  pass_fds=(write,), env=dict(os.environ, VODCHAPTERS_PIPE=str(write))) as proc:
-                writer.close()
-                raw = reader.read()
-        if proc.returncode == 0:
-            return json.loads(raw) if raw else []
-    except (OSError, ValueError):
-        pass
-    if event:
-        return []
-    sys.exit("Cannot start Restream. Check Node, Playwright, Chromium and profile permissions.")
-
-
-def login(dest=None) -> int:
-    print("Sign in to Restream, then close Chromium to save the session.", flush=True)
-    _browser(destination(dest))
-    return 0
-
-
-def collect_tracks(dest, event, title):
-    return _browser(dest, event, title)
-
-
 def manual(slug, directory):
-    sys.exit("Missing verified participant cameras. Run python -m vodchapters.restream login "
-             "and retry, or open Restream Storage -> Recordings -> Download -> Split video tracks. "
-             f"Save each Camera MKV as {directory}/{slug}--<participant>--camera.mkv and rerun acquire.")
+    pattern = directory / f"{slug}--<participant>--camera.mkv"
+    sys.exit("Open Restream Storage -> Recordings -> Download -> Split video tracks. "
+             f"Save each Camera MKV as {pattern}, then rerun acquire.")
 
 
 def index_entries(entries):
@@ -243,6 +208,8 @@ def local_cameras(directory, slug):
     paths = {}
     if slug:
         for path in sorted(directory.glob(f"{slug}--*--camera.mkv")):
+            if not path.is_file():
+                continue
             key = path.name[len(slug) + 2:-len("--camera.mkv")]
             if not key or key != slugify(key) or key in paths:
                 manual(slug, directory)
@@ -254,16 +221,15 @@ def plan(dest, required, refs, cameras, paths, expected):
     for name in required:
         present = name in refs and local_path(dest, refs[name]).is_file()
         print("Would verify" if present else "Would download", name)
-    for key, cam in cameras.items():
-        if local_path(dest, cam).is_file():
+    for key in sorted(expected | paths.keys()):
+        if key in cameras and local_path(dest, cameras[key]).is_file():
             print("Would verify camera", key)
-        elif key not in paths:
-            print("Would download camera", key)
-    for key, path in paths.items():
-        if key not in cameras or not local_path(dest, cameras[key]).is_file():
-            print("Would import", path.name)
-    if not (cameras or paths) or expected - cameras.keys() - paths.keys():
-        print("Would download split camera tracks via Storage")
+        elif key in paths:
+            print("Would import", paths[key].name)
+        else:
+            print("Download camera manually:", key)
+    if not (expected or paths):
+        print("Download all split camera tracks manually")
 
 
 def record(path, prior, url=None, audio=False):
@@ -307,34 +273,26 @@ def restore_recordings(manifest, data, event, target, recordings, missing, refs,
         save_manifest(manifest, data)
 
 
-def restore_cameras(dest, event, title, slug, inventory, expected, cameras, known, paths, expires):
-    directory = dest / "restream-split"
-    tracks = {}
+def restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expires):
+    # Persist newly discovered participants before importing any cameras.
+    if paths.keys() - expected:
+        expected.update(paths)
+        save(inventory, sorted(expected))
     if not (known or paths) or expected - known.keys() - paths.keys():
-        for track in collect_tracks(dest, event, title):
-            key = slugify(track["participant"])
-            if not key or key in tracks:
-                sys.exit("Duplicate or empty camera participant in Restream Storage")
-            tracks[key] = track
-        # Save names only. If interrupted, the next run must still require every camera.
-        if tracks:
-            expected.update(tracks)
-            save(inventory, sorted(expected | paths.keys()))
-        for key in tracks:
-            paths.setdefault(key, directory / f"{slug}--{key}--camera.mkv")
-
+        manual(slug, dest / "restream-split")
     for key, path in paths.items():
         if key in known:
             continue
         prior = cameras.get(key, {})
-        url = None if path.exists() else tracks[key]["url"]
-        info = record(path, prior, url)
-        participant = prior.get("participant") or tracks.get(key, {}).get("participant", key)
-        known[key] = dict(prior, participant=participant, file=str(path), expires_at=expires,
-                          expires_source="event recording", **info)
-        archived(dest, known[key])
-    if not known or expected - known.keys():
-        manual(slug, directory)
+        info = record(path, prior)
+        participant = prior.get("participant") or key
+        camera = dict(prior, participant=participant, file=str(path), expires_at=expires,
+                      expires_source="event recording", **info)
+        if camera.get("path"):
+            camera["path"] = str(path)
+        if not archived(dest, camera):
+            manual(slug, dest / "restream-split")
+        known[key] = camera
     return [known[key] for key in sorted(known)]
 
 
@@ -374,6 +332,9 @@ def acquire(args) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if load_manifest(manifest) != data:
             sys.exit("Archive changed during checks. Retry acquire.")
+        # An interrupted import can update the inventory without updating the manifest.
+        if inventory.exists():
+            expected.update(json.loads(inventory.read_text()))
         if missing:
             target, recordings = recording_api(event)
             if not slug:
@@ -385,8 +346,7 @@ def acquire(args) -> int:
 
         audio = refs["audio"]
         expires = audio.get("expires_at") or audio.get("recording_expires_at")
-        tracks = restore_cameras(dest, event, target["title"], slug, inventory, expected,
-                                 cameras, known, paths, expires)
+        tracks = restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expires)
         for entry in refs.values():
             entry["split_camera_tracks"] = tracks
         save_manifest(manifest, data)

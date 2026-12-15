@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Restream OAuth, transcripts and recording archive.
 
-Run `python -m vodchapters.restream` to check access, or add --authorize to grant it in a browser.
+Run `python -m vodchapters.restream` to check access, or add --authorize to grant it.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -158,10 +157,8 @@ def authorize() -> None:
     })
     url = f"{API_ROOT}/login?{query}"
     server = HTTPServer((redirect.hostname, redirect.port), CallbackHandler)
-    print("Opening Restream authorization in your browser...")
-    print(f"If it does not open, visit: {url}")
-    print("Waiting for the OAuth callback; no credentials will be printed.")
-    webbrowser.open(url)
+    print(f"Open this Restream authorization URL: {url}", flush=True)
+    print("Waiting for the OAuth callback.", flush=True)
     server.handle_request()
     server.server_close()
     if "code" not in result:
@@ -202,10 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--authorize", action="store_true")
     commands = parser.add_subparsers(dest="command")
-    login = commands.add_parser("login", help="Sign into Restream Storage in Chromium")
     acquire = commands.add_parser("acquire", help="Verify or restore event recordings and cameras")
-    for command in (login, acquire):
-        command.add_argument("--dest", type=Path, help="Archive directory")
+    acquire.add_argument("--dest", type=Path, help="Archive directory")
     acquire.add_argument("--event-id", required=True)
     acquire.add_argument("--date")
     acquire.add_argument("--slug")
@@ -220,8 +215,6 @@ def main(argv: list[str] | None = None) -> int:
         return check_transcripts()
 
     from . import restream_archive
-    if args.command == "login":
-        return restream_archive.login(args.dest)
     return restream_archive.acquire(args)
 
 

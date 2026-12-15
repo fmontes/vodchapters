@@ -1,9 +1,8 @@
-"""Offline coverage for the Restream CLI, recording archive and private browser bridge."""
+"""Offline coverage for the Restream CLI, recording archive and local camera import."""
 
 import hashlib
 import io
 import json
-import os
 import subprocess
 import traceback
 import urllib.error
@@ -18,7 +17,6 @@ from vodchapters import restream_archive as archive
 EVENT = "11111111-1111-1111-1111-111111111111"
 COMMAND = ["acquire", "--event-id", EVENT]
 URL = "https://example.invalid/media"
-TRACKS = [{"participant": "Aníbal Rojas", "url": URL}, {"participant": "Angela Ocando", "url": URL + "2"}]
 
 
 def forbidden(*args, **kwargs):
@@ -40,6 +38,19 @@ def response(body, status=200, **headers):
     return result
 
 
+def make_camera(dest, slug, participant):
+    path = dest / "restream-split" / f"{slug}--{participant}--camera.mkv"
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"camera")
+    return path
+
+
+@pytest.fixture
+def cameras(tmp_path):
+    return [make_camera(tmp_path, "una-charla-tecnica", participant)
+            for participant in ("angela-ocando", "anibal-rojas")]
+
+
 @pytest.fixture
 def media(monkeypatch):
     recordings = {prop: [dict(fileName=key + (".m4a" if key == "audio" else ".mp4"), expiresAt=99)]
@@ -49,17 +60,16 @@ def media(monkeypatch):
     monkeypatch.setattr(restream, "api_json", lambda path, token:
                         recordings if path.endswith("/recordings") else {"items": [target]})
     monkeypatch.setattr(restream, "request", lambda *a, **kw: json.dumps({"downloadUrl": URL}))
-    monkeypatch.setattr(archive, "collect_tracks", lambda *args: TRACKS)
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: response(b"media"))
     monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 60})
     return recordings
 
 
-def test_acquire_and_offline_recheck(media, tmp_path, monkeypatch, capsys):
+def test_acquire_and_offline_recheck(media, cameras, tmp_path, monkeypatch, capsys):
     assert archive.slugify("  Ángela...  OcaNdo ") == "angela-ocando"
     assert restream.main(COMMAND) == 0
-    camera = tmp_path / "restream-split/una-charla-tecnica--anibal-rojas--camera.mkv"
-    assert camera.read_bytes() == b"media"
+    camera = cameras[1]
+    assert camera.read_bytes() == b"camera"
     manifest = tmp_path / "masters.json"
     original = manifest.read_bytes()
     data = archive.load_manifest(manifest)
@@ -74,7 +84,6 @@ def test_acquire_and_offline_recheck(media, tmp_path, monkeypatch, capsys):
     archive.save(manifest, data)
     assert manifest.read_bytes() == original
     monkeypatch.setattr(archive, "recording_api", forbidden)
-    monkeypatch.setattr(archive, "collect_tracks", forbidden)
     monkeypatch.setattr(archive, "save", forbidden)
     monkeypatch.setattr(urllib.request, "urlopen", forbidden)
     capsys.readouterr()
@@ -86,8 +95,8 @@ def test_acquire_and_offline_recheck(media, tmp_path, monkeypatch, capsys):
         restream.main(COMMAND)
 
 
-def test_plan_and_verify_legacy_duplicates(media, tmp_path, monkeypatch, capsys):
-    restream.main(COMMAND + ["--slug", "short"])
+def test_plan_and_verify_legacy_duplicates(media, cameras, tmp_path, monkeypatch, capsys):
+    restream.main(COMMAND)
     manifest = tmp_path / "masters.json"
     data = archive.load_manifest(manifest)
     for entry in list(data["masters"]):
@@ -98,7 +107,6 @@ def test_plan_and_verify_legacy_duplicates(media, tmp_path, monkeypatch, capsys)
     original = json.dumps(data).encode()
     manifest.write_bytes(original)
     monkeypatch.setattr(archive, "recording_api", forbidden)
-    monkeypatch.setattr(archive, "collect_tracks", forbidden)
     monkeypatch.setattr(archive, "save", forbidden)
     capsys.readouterr()
     command = COMMAND + ["--slug", "longer-name", "--date", "2026-12-15"]
@@ -115,17 +123,17 @@ def test_plan_unknown_event(tmp_path, capsys):
     dest = tmp_path / "new"
     assert restream.main(COMMAND + ["--plan", "--dest", str(dest)]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 4 and all(line.startswith("Would download ") for line in lines)
+    assert lines == ["Would download audio", "Would download primary", "Would download secondary",
+                     "Download all split camera tracks manually"]
     assert not dest.exists()
 
 
-def test_restore_missing_recording_preserves_manifest(tmp_path, media, monkeypatch):
+def test_restore_missing_recording_preserves_manifest(tmp_path, media, cameras, monkeypatch):
     assert restream.main(COMMAND) == 0
     manifest = tmp_path / "masters.json"
     original = manifest.read_bytes()
     path = next((tmp_path / "video").glob("*-primary.mp4"))
     path.unlink()
-    monkeypatch.setattr(archive, "collect_tracks", forbidden)
     save = Mock(wraps=archive.save)
     monkeypatch.setattr(archive, "save", save)
     assert restream.main(COMMAND) == 0
@@ -134,62 +142,91 @@ def test_restore_missing_recording_preserves_manifest(tmp_path, media, monkeypat
     assert all(call.args[0] != manifest for call in save.call_args_list)
 
 
-def test_import_camera_without_browser(tmp_path, media, monkeypatch, capsys):
+def test_import_local_camera_without_subprocess(tmp_path, media, monkeypatch, capsys):
     media.pop("secondaryVideos")
-    path = tmp_path / "restream-split/talk--guest--camera.mkv"
-    path.parent.mkdir()
-    path.write_bytes(b"camera")
-    monkeypatch.setattr(archive, "collect_tracks", forbidden)
+    path = make_camera(tmp_path, "talk", "guest")
     command = COMMAND + ["--slug", "talk"]
     assert restream.main(command + ["--plan"]) == 0
     assert f"Would import {path.name}" in capsys.readouterr().out
     assert restream.main(command) == 0
     monkeypatch.setattr(archive, "recording_api", forbidden)
+    monkeypatch.setattr(archive, "probe", forbidden)
     assert restream.main(command) == 0
 
 
-@pytest.mark.parametrize("names", [["Aníbal", "anibal."], ["..."], [""]])
-def test_invalid_participants(media, monkeypatch, names):
-    monkeypatch.setattr(archive, "collect_tracks", lambda *args: [
-        {"participant": name, "url": URL} for name in names])
-    with pytest.raises(SystemExit, match="Duplicate or empty"):
+@pytest.mark.parametrize("name", ["Aníbal", "anibal.", "...", ""])
+def test_invalid_local_participant(tmp_path, name):
+    make_camera(tmp_path, "talk", name)
+    with pytest.raises(SystemExit, match="Split video tracks"):
+        restream.main(COMMAND + ["--slug", "talk"])
+
+
+def test_missing_cameras_exits_with_manual_instructions(tmp_path, media):
+    with pytest.raises(SystemExit) as exc:
         restream.main(COMMAND)
+    assert str(exc.value) == (
+        "Open Restream Storage -> Recordings -> Download -> Split video tracks. "
+        f"Save each Camera MKV as {tmp_path}/restream-split/"
+        "una-charla-tecnica--<participant>--camera.mkv, then rerun acquire."
+    )
 
 
-def test_interrupted_cameras_require_full_inventory(tmp_path, media, monkeypatch):
+def test_interrupted_cameras_require_full_inventory(tmp_path, media, cameras, monkeypatch, capsys):
     inventory = tmp_path / ".state" / f"{EVENT}-cameras.json"
 
-    def fetch(request, **kwargs):
-        if request.full_url == URL + "2":
+    def interrupt(path, *args):
+        if path == cameras[1]:
             assert json.loads(inventory.read_text()) == ["angela-ocando", "anibal-rojas"]
-            raise OSError
-        return response(b"media")
+            raise KeyboardInterrupt
+        return {"duration": 60}
 
-    monkeypatch.setattr(urllib.request, "urlopen", fetch)
-    with pytest.raises(SystemExit, match="Interrupted"):
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(archive, "probe", interrupt)
         restream.main(COMMAND)
-    assert len(list((tmp_path / "restream-split").glob("*.mkv"))) == 1
+    cameras[1].unlink()
     monkeypatch.setattr(archive, "recording_api", forbidden)
-    monkeypatch.setattr(archive, "collect_tracks", lambda *args: [])
-    with pytest.raises(SystemExit, match="Restream Storage -> Recordings -> Download -> Split video tracks"
-                                        ".*restream-split/una-charla-tecnica--<participant>--camera.mkv"):
+    capsys.readouterr()
+    assert restream.main(COMMAND + ["--plan"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"Would import {cameras[0].name}" in lines
+    assert "Download camera manually: anibal-rojas" in lines
+    with pytest.raises(SystemExit, match="Split video tracks"):
         restream.main(COMMAND)
+    assert all(not entry["split_camera_tracks"]
+               for entry in archive.load_manifest(tmp_path / "masters.json")["masters"])
+    make_camera(tmp_path, "una-charla-tecnica", "anibal-rojas")
+    assert restream.main(COMMAND) == 0
 
 
-def test_missing_camera_and_wrong_replacement(tmp_path, media, monkeypatch):
+def test_missing_camera_and_wrong_replacement(media, cameras, monkeypatch, capsys):
     restream.main(COMMAND)
-    path = next((tmp_path / "restream-split").glob("*.mkv"))
+    path = cameras[0]
     path.unlink()
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: response(b"other"))
-    with pytest.raises(SystemExit, match="SHA-256 mismatch"):
-        restream.main(COMMAND)
-    assert not path.exists()
-    monkeypatch.setattr(archive, "collect_tracks", lambda *args: [])
+    monkeypatch.setattr(archive, "recording_api", forbidden)
+    capsys.readouterr()
+    assert restream.main(COMMAND + ["--plan"]) == 0
+    assert "Download camera manually: angela-ocando" in capsys.readouterr().out.splitlines()
     with pytest.raises(SystemExit, match="Split video tracks"):
         restream.main(COMMAND)
     path.write_bytes(b"other")
     with pytest.raises(SystemExit, match="Archive SHA-256/size mismatch"):
         restream.main(COMMAND)
+
+
+def test_restore_camera_from_local_file_with_legacy_manifest_path(tmp_path, media, cameras, monkeypatch):
+    assert restream.main(COMMAND) == 0
+    manifest = tmp_path / "masters.json"
+    data = archive.load_manifest(manifest)
+    for entry in data["masters"]:
+        entry["split_camera_tracks"][0]["path"] = str(tmp_path / "old-camera.mkv")
+    archive.save(manifest, data)
+    monkeypatch.setattr(archive, "recording_api", forbidden)
+
+    assert restream.main(COMMAND) == 0
+
+    for entry in archive.load_manifest(manifest)["masters"]:
+        camera = entry["split_camera_tracks"][0]
+        assert archive.local_path(tmp_path, camera) == cameras[0]
 
 
 @pytest.fixture
@@ -297,36 +334,7 @@ def test_request_redacts_errors(monkeypatch, failure):
     assert marker not in rendered and url not in rendered
 
 
-def test_private_browser_pipe(tmp_path, monkeypatch, capsys):
-    profile = tmp_path / ".restream-browser"
-    profile.mkdir(mode=0o755)
-
-    def launch(command, *, stdout, stderr, pass_fds, env):
-        assert stdout == stderr == subprocess.DEVNULL
-        fd, = pass_fds
-        assert fd == int(env["VODCHAPTERS_PIPE"])
-        assert command[-3:] == [profile, EVENT, "Title"]
-        os.write(fd, json.dumps(TRACKS).encode())
-        return MockProcess()
-
-    class MockProcess:
-        returncode = 0
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            pass
-
-    monkeypatch.setattr(subprocess, "Popen", launch)
-    assert archive.collect_tracks(tmp_path, EVENT, "Title") == TRACKS
-    assert profile.stat().st_mode & 0o777 == 0o700
-    assert capsys.readouterr() == ("", "")
-    monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=FileNotFoundError))
-    assert archive.collect_tracks(tmp_path, EVENT, "Title") == []
-
-
-def test_existing_modes_and_login(monkeypatch, tmp_path):
+def test_oauth_and_transcript_modes(monkeypatch):
     authorize = Mock()
     monkeypatch.setattr(restream, "authorize", authorize)
     assert restream.main(["--authorize"]) == 0
@@ -334,7 +342,3 @@ def test_existing_modes_and_login(monkeypatch, tmp_path):
     monkeypatch.setattr(restream, "refresh_access_token", lambda: "test")
     monkeypatch.setattr(restream, "api_json", lambda *args: {"items": []})
     assert restream.main([]) == 2
-    browser = Mock()
-    monkeypatch.setattr(archive, "_browser", browser)
-    assert restream.main(["login", "--dest", str(tmp_path / "other")]) == 0
-    browser.assert_called_once_with((tmp_path / "other").resolve())

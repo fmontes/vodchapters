@@ -79,6 +79,8 @@ Create an application in Restream's developer portal with the scopes `stream.rea
 .venv/bin/python -m vodchapters.restream --authorize
 ```
 
+Open the authorization URL printed by the command and approve access.
+
 Without Restream every video uses the audio path.
 
 ### Archive Restream recordings
@@ -91,26 +93,21 @@ Run the Restream module on its own to check OAuth refresh and fetch an available
   --date 2026-12-15 --slug devrel-con-un-ejercito-de-agentes --plan
 ```
 
-`--plan` works offline, starts no browser and writes nothing. For a new event it lists possible downloads, including the optional secondary video. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing media. A mismatch stops the run. Repeating the command resumes interrupted transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
+`--plan` previews recording downloads, including the optional secondary video, and lists which cameras to download manually or import locally. It works offline and leaves the archive untouched. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
 
-Restoring split cameras requires a separate, one-time Storage sign-in. Install Node.js, Playwright and Chromium, then run the following command, sign in and close Chromium.
+1. Open **Restream Storage → Recordings → Download → Split video tracks**.
+2. Save every Camera MKV as `restream-split/<slug>--<participant>--camera.mkv` under the archive directory. Use the same event slug as `acquire` and kebab-case participant names such as `anibal-rojas`.
+3. Rerun `acquire` with the same event arguments and without `--plan`. It imports the local files into `masters.json` and verifies their byte counts and SHA-256 checksums. A second run verifies the same files without changing the archive.
 
-```bash
-.venv/bin/python -m vodchapters.restream login
-```
-
-Both commands accept `--dest DIR`. Use the same directory for login and acquisition. The default is `VODCHAPTERS_RESTREAM_DEST` if set, otherwise `~/Developer/business/ocorres/clips/masters`. Keep this directory private and outside version control. The archive requires a system with `flock`, hard links and `ffprobe`.
+`acquire` accepts `--dest DIR`. The default is `VODCHAPTERS_RESTREAM_DEST` if set, otherwise `~/Developer/business/ocorres/clips/masters`. Keep this directory private and outside version control. The archive requires a system with `flock`, hard links and `ffprobe`.
 
 | Path under the archive | Contents |
 | --- | --- |
 | `video/` | Composite recordings and audio |
 | `restream-split/<slug>--<participant>--camera.mkv` | One camera per participant, with names like `anibal-rojas` |
 | `masters.json` | Recording metadata, file locations, sizes, checksums and camera lists |
-| `.restream-browser/` | Private Chromium profile (0700) |
-| `.state/<event_id>-cameras.json` | Expected camera names saved before camera downloads begin |
+| `.state/<event_id>-cameras.json` | Expected camera names saved before import so a retry requires the full set |
 | `.acquire.lock` | Lock for archive updates |
-
-If the browser cannot collect cameras, open **Restream Storage → Recordings → Download → Split video tracks**, save every Camera MKV using the naming pattern above and rerun `acquire` to import them.
 
 ### Transcription engine
 
@@ -243,7 +240,7 @@ The tests use a temporary data folder and a fake YouTube client; they never cont
 | `chapters.py` | Chapter rules, generation through Claude Code, shifting and formatting. |
 | `youtube.py` | Channel listing and audio download with `yt-dlp`, and the YouTube Data API. |
 | `restream.py`, `auth.py` | Restream and Google logins. |
-| `restream_archive.py`, `restream_browser.cjs` | Recording verification, resumable downloads and split cameras from Restream Storage. |
+| `restream_archive.py` | Recording verification, resumable downloads and local import of split cameras. |
 | `state.py`, `settings.py` | The progress database, and paths, constants and shared errors. |
 
 ## Limits
