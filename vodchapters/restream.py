@@ -277,6 +277,7 @@ class WebSession:
         # Chrome, the Keychain and the network are only touched on first use, so a --plan
         # run or a plain construction stays offline.
         self._cookies = None if cookies is None else dict(cookies)
+        self._access_refresh_attempted = False
 
     @property
     def cookies(self) -> dict[str, str]:
@@ -311,23 +312,35 @@ class WebSession:
             if name.strip() in {"accessToken", "accessXsrfToken"} and value.strip():
                 self.cookies[name.strip()] = value.strip()
 
+    def _ensure_access(self) -> None:
+        if self.cookies.get("accessToken"):
+            self._access_refresh_attempted = False
+            return
+        if self._access_refresh_attempted:
+            return
+        self._access_refresh_attempted = True
+        self.refresh()
+
     def token(self) -> str:
-        if not self.cookies.get("accessToken"):
-            self.refresh()
+        self._ensure_access()
         body, _ = self._get(f"{self.WEB}/v2/api/recordings/token")
         return json.loads(body)["token"]
 
     def recordings(self) -> list:
+        self._ensure_access()
         body, _ = self._get(f"{self.SR}/studio-recordings")
         payload = json.loads(body)
         return payload if isinstance(payload, list) else payload.get("recordings", [])
 
     def metadata(self, suid: str) -> dict:
+        self._ensure_access()
         body, _ = self._get(f"{self.SR}/studio-recordings/{urllib.parse.quote(suid, safe='')}/metadata")
         return json.loads(body)
 
     def download_url(self, suid: str, file_name: str) -> str:
         token = self.token()
+        # Restream's studio download endpoint requires the .mkv suffix even when the
+        # metadata fileName already ends in .mkv; omitting it returns HTTP 400.
         return (f"{self.SR}/download/studio-recordings/"
                 f"{urllib.parse.quote(suid, safe='')}/{urllib.parse.quote(file_name, safe='')}.mkv"
                 f"?token={urllib.parse.quote(token, safe='')}")

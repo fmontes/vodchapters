@@ -90,8 +90,9 @@ def session_routes(token="down-token"):
                             "accessXsrfToken=access-xsrf-marker; Path=/"])),
         ("/v2/api/recordings/token", FakeResponse({"token": token})),
         ("/metadata", FakeResponse({"clients": []})),
-        ("/studio-recordings", FakeResponse([{"suid": "studio-id", "title": "Talk",
-                                              "timestamp": 1, "expiresAt": 2}])),
+        ("/studio-recordings", FakeResponse([{
+            "user_id": 3885719, "event_id": EVENT, "suid": "studio-id",
+            "timestamp": 1, "expires_at": 2}])),
     ]
 
 
@@ -142,8 +143,9 @@ def test_web_session_headers_refresh_and_download(monkeypatch):
     monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, session_routes()))
     session = restream.WebSession({"refreshToken": "refresh-marker",
                                    "refreshXsrfToken": XRST})
-    assert session.recordings() == [{"suid": "studio-id", "title": "Talk",
-                                     "timestamp": 1, "expiresAt": 2}]
+    assert session.recordings() == [{
+        "user_id": 3885719, "event_id": EVENT, "suid": "studio-id",
+        "timestamp": 1, "expires_at": 2}]
     headers = calls[0][1]
     assert headers["x-xsrf-rtoken"] == XRST
     assert headers["cookie"] == f"refreshToken=refresh-marker; refreshXsrfToken={XRST}"
@@ -180,7 +182,45 @@ def test_web_session_propagates_401(monkeypatch):
     monkeypatch.setattr(restream.urllib.request, "urlopen",
                         dispatcher(calls, [("/studio-recordings", error)]))
     with pytest.raises(urllib.error.HTTPError):
-        restream.WebSession({"refreshToken": "refresh-marker"}).recordings()
+        restream.WebSession({"refreshToken": "refresh-marker",
+                             "accessToken": "access-marker",
+                             "accessXsrfToken": "access-xsrf-marker"}).recordings()
+
+
+def test_access_scoped_requests_refresh_when_access_token_is_missing(monkeypatch):
+    calls = []
+    monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, session_routes()))
+    session = restream.WebSession({"refreshToken": "refresh-marker",
+                                   "refreshXsrfToken": XRST})
+    session.recordings()
+    session.metadata("studio-id")
+    urls = [url.split("?")[0] for url, _ in calls]
+    assert urls == [
+        f"{restream.WEB_ROOT}/v2/public/refresh/refreshAccessToken",
+        f"{restream.STUDIO_ROOT}/studio-recordings",
+        f"{restream.STUDIO_ROOT}/studio-recordings/studio-id/metadata",
+    ]
+    for _, headers in calls[1:]:
+        assert headers["x-axsrf-token"] == "access-xsrf-marker"
+        assert "accessToken=access-marker" in headers["cookie"]
+
+
+def test_missing_access_token_refreshes_at_most_once(monkeypatch):
+    calls = []
+    routes = [
+        ("/v2/public/refresh/refreshAccessToken", FakeResponse(b"", [])),
+        ("/v2/api/recordings/token", FakeResponse({"token": "down-token"})),
+        ("/metadata", FakeResponse({"clients": []})),
+        ("/studio-recordings", FakeResponse([])),
+    ]
+    monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, routes))
+    session = restream.WebSession({"refreshToken": "refresh-marker"})
+    session.recordings()
+    session.metadata("studio-id")
+    session.token()
+    urls = [url.split("?")[0] for url, _ in calls]
+    assert urls.count(f"{restream.WEB_ROOT}/v2/public/refresh/refreshAccessToken") == 1
+    assert len(urls) == 4
 
 
 def test_web_session_never_prints_cookies_or_tokens(monkeypatch, capsys):
