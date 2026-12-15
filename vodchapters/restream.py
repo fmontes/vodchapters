@@ -195,10 +195,10 @@ def chrome_safe_storage_password() -> str:
         result = None
     if result is None or result.returncode != 0 or not result.stdout.strip():
         raise RuntimeError(
-            "Could not read the Chrome Safe Storage key from the macOS Keychain. "
-            "Approve the Keychain prompt, or run "
-            '`security find-generic-password -w -s "Chrome Safe Storage" -a Chrome` once, '
-            "then rerun acquire.")
+            "Could not read the Chrome Safe Storage key from the macOS Keychain. Choose "
+            '\u201cAlways Allow\u201d when Chrome Safe Storage asks for approval, and run this '
+            "from your logged-in GUI session (for example a launchd LaunchAgent under gui/$UID) "
+            "rather than a background daemon, then rerun acquire.")
     return result.stdout.strip()
 
 
@@ -272,7 +272,15 @@ class WebSession:
     SR = STUDIO_ROOT
 
     def __init__(self, cookies: dict[str, str] | None = None):
-        self.cookies = dict(cookies) if cookies else chrome_cookies()
+        # Chrome, the Keychain and the network are only touched on first use, so a --plan
+        # run or a plain construction stays offline.
+        self._cookies = None if cookies is None else dict(cookies)
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        if self._cookies is None:
+            self._cookies = chrome_cookies()
+        return self._cookies
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -367,13 +375,11 @@ def main(argv: list[str] | None = None) -> int:
         return check_transcripts()
 
     from . import restream_archive
-    if args.plan:
-        return restream_archive.acquire(args)
     try:
-        camera_source = WebSession()
+        return restream_archive.acquire(args, camera_source=WebSession())
     except RuntimeError as error:
+        # The session is lazy: a missing Keychain item or Chrome login surfaces here.
         sys.exit(str(error))
-    return restream_archive.acquire(args, camera_source=camera_source)
 
 
 if __name__ == "__main__":

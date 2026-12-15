@@ -173,6 +173,36 @@ def test_acquire_cameras_from_supplied_source(media, camera_source, tmp_path, mo
     assert not camera_source.mock_calls
 
 
+def test_fresh_event_is_resolved_before_the_camera_source(media, camera_source, tmp_path, monkeypatch):
+    """A fresh dest has no manifest entry, so recording_api must fill the title first."""
+    slug = "una-charla-tecnica"
+    calls = []
+    target = dict(id=EVENT, title="Una charla... técnica", startedAt=42)
+
+    def recording_api(event, name=None):
+        calls.append("recording_api")
+        return (target, media) if name is None else URL + "/" + name
+
+    def recordings():
+        calls.append("recordings")
+        return [dict(suid="studio-id", title=target["title"], timestamp=43, expiresAt=120)]
+
+    monkeypatch.setattr(archive, "recording_api", recording_api)
+    monkeypatch.setattr(camera_source, "recordings", recordings)
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=slug, plan=False)
+
+    assert not (tmp_path / "masters.json").exists()
+    assert archive.acquire(args, camera_source=camera_source) == 0
+    assert calls[0] == "recording_api" and calls.count("recordings") == 1
+    assert calls.index("recordings") > 0
+    entries = archive.load_manifest(tmp_path / "masters.json")["masters"]
+    assert {entry["role"] for entry in entries} == set(archive.ROLES)
+    assert [camera["participant"] for camera in entries[0]["split_camera_tracks"]] == [
+        "Ángela Ocando", "Aníbal Rojas"]
+    downloaded = tmp_path / "restream-split" / f"{slug}--anibal-rojas--camera.mkv"
+    assert downloaded.read_bytes() == b"media"
+
+
 def test_camera_source_size_mismatch_preserves_manifest(media, camera_source, tmp_path):
     args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
     camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][0]["fileSize"] = 6

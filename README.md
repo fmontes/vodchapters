@@ -93,13 +93,15 @@ Run the Restream module on its own to check OAuth refresh and fetch an available
   --date 2026-12-15 --slug devrel-con-un-ejercito-de-agentes --plan
 ```
 
-`--plan` works offline and leaves the archive untouched. It lists recordings to verify or download and cameras to verify or import. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
+`--plan` works offline and leaves the archive untouched. It lists recordings to verify or download and cameras to verify, import or download from Restream. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
 
 Omit `--plan` and `acquire` also downloads each participant's isolated camera from Restream. The event recordings use the configured OAuth grant; the split cameras use the Restream session in your Chrome profile.
 
 **Split cameras from the Chrome session.** No browser is launched. `acquire` copies Chrome's cookie store — `~/Library/Application Support/Google/Chrome/Default`, or `VODCHAPTERS_CHROME_PROFILE` if set — reads only the `restream.io` rows from that throwaway copy, decrypts them in memory with the system `openssl` tool and a key it reads from the login Keychain, and keeps cookies and access tokens on the running process. Nothing but the archive is written to disk. Chrome's own cookie file is never modified.
 
-macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain. Allow it once per run, or choose **Always Allow** so later runs are silent. If you deny the prompt, `acquire` stops with a line asking you to approve it, or to run `security find-generic-password -w -s "Chrome Safe Storage" -a Chrome` once yourself; rerun afterwards.
+The Chrome session is opened lazily, on the first camera request, so `--plan` never touches Chrome, the Keychain or the network.
+
+macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain: approve it once and choose **Always Allow** so later runs are silent. The read also only works from your logged-in GUI session — a launchd `LaunchAgent` under `gui/$UID` works, a background daemon does not, and `security` then fails with `errSecInteractionNotAllowed` (36) even for an item you already approved. When either requirement is unmet, `acquire` stops with one line asking you to approve the prompt and rerun from the GUI session.
 
 If the session has expired, `acquire` stops with `Restream camera source authorization expired. Renew access and rerun acquire.` Sign in once at <https://restream.io> in Chrome, then rerun. When Chrome holds no Restream session at all, the message names the profile it looked at and asks you to sign in once at <https://restream.io> in Chrome.
 

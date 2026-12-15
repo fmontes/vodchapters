@@ -205,32 +205,68 @@ def wire(monkeypatch, captured):
     monkeypatch.setattr(archive, "acquire", fake_acquire)
 
 
-def test_main_passes_a_web_session_except_when_planning(monkeypatch):
-    captured = {}
-    wire(monkeypatch, captured)
-    sentinel = object()
-    monkeypatch.setattr(restream, "WebSession", lambda *args, **kwargs: sentinel)
+def test_main_always_passes_the_lazy_web_session(monkeypatch):
+    captured = []
+    monkeypatch.setattr(archive, "acquire",
+                        lambda args, *, camera_source=None: captured.append(camera_source) or 0)
 
     assert restream.main(["acquire", "--event-id", EVENT, "--plan"]) == 0
-    assert captured["camera_source"] is None
-
     assert restream.main(["acquire", "--event-id", EVENT]) == 0
-    assert captured["camera_source"] is sentinel
+    assert len(captured) == 2
+    assert all(isinstance(source, restream.WebSession) for source in captured)
 
 
-def test_main_reports_a_missing_session_without_a_traceback(monkeypatch, capsys):
-    captured = {}
-    wire(monkeypatch, captured)
+def test_web_session_construction_is_lazy(monkeypatch):
+    calls = []
+    monkeypatch.setattr(restream, "chrome_cookies", lambda *args, **kwargs: calls.append(1) or {})
+    session = restream.WebSession()
+    assert calls == []
+    assert session.cookies == {}
+    assert calls == [1]
+
+
+def test_plan_stays_offline_with_a_lazy_session(monkeypatch, tmp_path, capsys):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the plan path must not leave the process")
+
+    monkeypatch.setattr(restream.urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(restream, "chrome_cookies", forbidden)
+    monkeypatch.setattr(restream, "chrome_safe_storage_password", forbidden)
+    dest = tmp_path / "fresh"
+
+    assert restream.main(["acquire", "--event-id", EVENT, "--plan",
+                          "--dest", str(dest)]) == 0
+    out = capsys.readouterr().out
+    assert "Would discover and download split cameras from Restream" in out
+    assert "manually" not in out
+    assert not dest.exists()
+
+
+def test_plan_lists_the_known_split_cameras(monkeypatch, tmp_path, capsys):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the plan path must not leave the process")
+
+    monkeypatch.setattr(restream.urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(restream, "chrome_cookies", forbidden)
+    dest = tmp_path / "known"
+    inventory = dest / ".state" / f"{EVENT}-cameras.json"
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text(json.dumps(["angela-ocando"]))
+
+    assert restream.main(["acquire", "--event-id", EVENT, "--plan",
+                          "--dest", str(dest)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "Would download camera from Restream angela-ocando" in lines
+    assert not any("manually" in line for line in lines)
+
+
+def test_main_reports_a_session_error_without_a_traceback(monkeypatch, capsys):
     message = "No Restream web session was found in Chrome (profile: test). Sign in once."
-    monkeypatch.setattr(restream, "WebSession", lambda *args, **kwargs: (_ for _ in ()).throw(
+    monkeypatch.setattr(archive, "acquire", lambda args, *, camera_source=None: (_ for _ in ()).throw(
         RuntimeError(message)))
 
     with pytest.raises(SystemExit) as caught:
         restream.main(["acquire", "--event-id", EVENT])
     assert str(caught.value) == message
-    assert "camera_source" not in captured
     out, err = capsys.readouterr()
     assert "Traceback" not in out + err
-
-    assert restream.main(["acquire", "--event-id", EVENT, "--plan"]) == 0
-    assert captured["camera_source"] is None
