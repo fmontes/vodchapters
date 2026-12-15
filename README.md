@@ -93,11 +93,15 @@ Run the Restream module on its own to check OAuth refresh and fetch an available
   --date 2026-12-15 --slug devrel-con-un-ejercito-de-agentes --plan
 ```
 
-`--plan` previews recording downloads, including the optional secondary video, and lists which cameras to download manually or import locally. It works offline and leaves the archive untouched. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
+`--plan` works offline and leaves the archive untouched. It lists recordings to verify or download and cameras to verify or import. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
 
 1. Open **Restream Storage → Recordings → Download → Split video tracks**.
 2. Save every Camera MKV as `restream-split/<slug>--<participant>--camera.mkv` under the archive directory. Use the same event slug as `acquire` and kebab-case participant names such as `anibal-rojas`.
 3. Rerun `acquire` with the same event arguments and without `--plan`. It imports the local files into `masters.json` and verifies their byte counts and SHA-256 checksums. A second run verifies the same files without changing the archive.
+
+`acquire` uses the configured Restream OAuth grant for the event recordings and imports split cameras from disk. It runs without opening a browser or reading a Chrome profile or Keychain item.
+
+Python callers can pass an authorized `camera_source` to `restream_archive.acquire()`. The source supplies `recordings()`, `metadata(suid)`, and `download_url(suid, file_name)`. The archive prefers existing local cameras and checks downloaded tracks against the source's file size. Download URLs are used in memory.
 
 `acquire` accepts `--dest DIR`. The default is `VODCHAPTERS_RESTREAM_DEST` if set, otherwise `~/Developer/business/ocorres/clips/masters`. Keep this directory private and outside version control. The archive requires a system with `flock`, hard links and `ffprobe`.
 

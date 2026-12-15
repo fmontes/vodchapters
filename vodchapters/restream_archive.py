@@ -13,8 +13,10 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import urllib.error
 import urllib.request
 import uuid
+from functools import partial
 from pathlib import Path
 
 from . import restream
@@ -137,7 +139,7 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
                 f.flush()
                 os.fsync(f.fileno())
     except Exception:
-        sys.exit(f"Interrupted download of {path.name}. Re-run acquire to resume.")
+        raise SystemExit(f"Interrupted download of {path.name}. Re-run acquire to resume.") from None
     sha = digest.hexdigest()
     if (part.stat().st_size != total or (expected_size is not None and expected_size != total)
             or (expected is not None and expected != sha) or sha != file_digest(part).hexdigest()):
@@ -217,7 +219,74 @@ def local_cameras(directory, slug):
     return paths
 
 
-def plan(dest, required, refs, cameras, paths, expected):
+def timestamp_seconds(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        if not isinstance(value, str):
+            return math.inf
+        try:
+            date = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return math.inf
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=datetime.timezone.utc)
+        return date.timestamp()
+    if not math.isfinite(seconds):
+        return math.inf
+    return seconds / 1000 if abs(seconds) >= 100_000_000_000 else seconds
+
+
+def match_recording(recordings, title, started_at) -> dict:
+    title_matches = [recording for recording in recordings if recording.get("title") == title]
+    if len(title_matches) == 1:
+        return title_matches[0]
+
+    started = timestamp_seconds(started_at)
+    nearby = []
+    for recording in title_matches or recordings:
+        distance = abs(timestamp_seconds(recording.get("timestamp")) - started)
+        if distance <= 300:
+            nearby.append((distance, recording))
+    nearby.sort(key=lambda candidate: candidate[0])
+    if nearby and (len(nearby) == 1 or nearby[0][0] < nearby[1][0]):
+        return nearby[0][1]
+    sys.exit(f"Cannot match Restream recording for {title!r}: found {len(nearby)} candidates within 300 seconds.")
+
+
+def camera_metadata(metadata: dict) -> dict:
+    tracks = {}
+    try:
+        for client in metadata["clients"]:
+            for stream in client["mediaStreams"]:
+                if stream["kind"] != "WEBCAM":
+                    continue
+                for consumer in stream["consumers"]:
+                    participant = client["clientName"]
+                    key = slugify(participant)
+                    file_name, file_size = consumer["fileName"], consumer["fileSize"]
+                    if (not key or key in tracks or not isinstance(file_name, str) or not file_name
+                            or type(file_size) is not int or file_size <= 0):
+                        sys.exit("Unexpected or duplicate Restream split camera metadata.")
+                    tracks[key] = dict(participant=participant, file_name=file_name,
+                                       file_size=file_size, kind=consumer["kind"])
+    except (AttributeError, KeyError, TypeError):
+        sys.exit("Unexpected Restream split camera metadata.")
+    return tracks
+
+
+def camera_request(operation, *args):
+    try:
+        return operation(*args)
+    except urllib.error.HTTPError as error:
+        if error.code == 401:
+            raise SystemExit("Restream camera source authorization expired. Renew access and rerun acquire.") from None
+    except Exception:
+        pass
+    sys.exit("Restream split camera request failed. Rerun acquire to retry.")
+
+
+def plan(dest, required, refs, cameras, paths, expected, has_camera_source=False):
     for name in required:
         present = name in refs and local_path(dest, refs[name]).is_file()
         print("Would verify" if present else "Would download", name)
@@ -226,10 +295,15 @@ def plan(dest, required, refs, cameras, paths, expected):
             print("Would verify camera", key)
         elif key in paths:
             print("Would import", paths[key].name)
+        elif has_camera_source:
+            print("Would download camera from Restream", key)
         else:
             print("Download camera manually:", key)
     if not (expected or paths):
-        print("Download all split camera tracks manually")
+        print("Would discover and download split cameras from Restream" if has_camera_source else
+              "Download all split camera tracks manually")
+    elif has_camera_source and not cameras:
+        print("Would check Restream for additional split cameras")
 
 
 def record(path, prior, url=None, audio=False):
@@ -273,30 +347,47 @@ def restore_recordings(manifest, data, event, target, recordings, missing, refs,
         save_manifest(manifest, data)
 
 
-def restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expires):
+def restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expires,
+                    *, remote_tracks=None, download_url=None):
+    directory = dest / "restream-split"
+    listed_tracks = remote_tracks or {}
+    available = paths.keys() | listed_tracks.keys()
     # Persist newly discovered participants before importing any cameras.
-    if paths.keys() - expected:
-        expected.update(paths)
+    if available - expected:
+        expected.update(available)
         save(inventory, sorted(expected))
-    if not (known or paths) or expected - known.keys() - paths.keys():
-        manual(slug, dest / "restream-split")
-    for key, path in paths.items():
-        if key in known:
-            continue
+    if not (known or available) or expected - known.keys() - available:
+        if remote_tracks is not None:
+            sys.exit("Restream split camera metadata is missing the expected tracks.")
+        manual(slug, directory)
+    for key in sorted(available - known.keys()):
         prior = cameras.get(key, {})
-        info = record(path, prior)
-        participant = prior.get("participant") or key
-        camera = dict(prior, participant=participant, file=str(path), expires_at=expires,
+        track = listed_tracks.get(key)
+        path = paths.get(key)
+        if path is None:
+            path = directory / f"{slug}--{key}--camera.mkv"
+            url = camera_request(download_url, track["file_name"])
+            info = download(url, path, expected=prior.get("sha256"), expected_size=track["file_size"])
+        else:
+            info = record(path, prior)
+        participant = track["participant"] if track else prior.get("participant") or key
+        camera_expires = expires
+        if track is None and "file_name" in prior:
+            camera_expires = prior.get("expires_at", expires)
+        camera = dict(prior, participant=participant, file=str(path), expires_at=camera_expires,
                       expires_source="event recording", **info)
+        if track:
+            camera.update(file_name=track["file_name"], kind=track["kind"])
         if camera.get("path"):
             camera["path"] = str(path)
-        if not archived(dest, camera):
-            manual(slug, dest / "restream-split")
+        if key in paths and not archived(dest, camera):
+            manual(slug, directory)
         known[key] = camera
     return [known[key] for key in sorted(known)]
 
 
-def acquire(args) -> int:
+def acquire(args, *, camera_source=None) -> int:
+    """Archive an event with an optional source providing recordings, metadata and download URLs."""
     try:
         event = str(uuid.UUID(args.event_id))
         if args.date and datetime.date.fromisoformat(args.date).isoformat() != args.date:
@@ -319,7 +410,7 @@ def acquire(args) -> int:
         expected.update(json.loads(inventory.read_text()))
     required = target.get("recording_roles", list(ROLES))
     if args.plan:
-        plan(dest, required, refs, cameras, paths, expected)
+        plan(dest, required, refs, cameras, paths, expected, camera_source is not None)
         return 0
 
     missing = [name for name in required if name not in refs or not archived(dest, refs[name])]
@@ -342,12 +433,30 @@ def acquire(args) -> int:
                 paths = local_cameras(dest / "restream-split", slug)
             if not slug:
                 sys.exit("Supply a kebab-case slug with --slug")
+
+        remote_tracks = download_url = camera_expires = None
+        if camera_source is not None and (not cameras or expected - known.keys()):
+            split_recording = match_recording(camera_request(camera_source.recordings), target["title"],
+                                              target.get("startedAt", target.get("started_at")))
+            suid = split_recording.get("suid")
+            camera_expires = split_recording.get("expiresAt")
+            if not isinstance(suid, str) or not suid or camera_expires is None:
+                sys.exit("Unexpected Restream split camera recording metadata.")
+            remote_tracks = camera_metadata(camera_request(camera_source.metadata, suid))
+            if not (known or paths or remote_tracks) or expected - known.keys() - paths.keys() - remote_tracks.keys():
+                sys.exit("Restream split camera metadata is missing the expected tracks.")
+            download_url = partial(camera_source.download_url, suid)
+
+        if missing:
             restore_recordings(manifest, data, event, target, recordings, missing, refs, slug, args.date)
 
         audio = refs["audio"]
-        expires = audio.get("expires_at") or audio.get("recording_expires_at")
-        tracks = restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expires)
-        for entry in refs.values():
-            entry["split_camera_tracks"] = tracks
+        expires = (camera_expires if remote_tracks is not None else
+                   audio.get("expires_at") or audio.get("recording_expires_at"))
+        tracks = restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expires,
+                                 remote_tracks=remote_tracks, download_url=download_url)
+        for entry in data["masters"]:
+            if entry["event_id"] == event:
+                entry["split_camera_tracks"] = tracks
         save_manifest(manifest, data)
     return 0

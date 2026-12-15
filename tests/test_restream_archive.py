@@ -7,6 +7,7 @@ import subprocess
 import traceback
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -63,6 +64,144 @@ def media(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: response(b"media"))
     monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 60})
     return recordings
+
+
+@pytest.fixture
+def camera_source():
+    source = Mock()
+    source.recordings.return_value = [
+        dict(suid="studio-id", title="Una charla... técnica", timestamp=43, expiresAt=120),
+    ]
+    source.metadata.return_value = {
+        "clients": [
+            {
+                "clientName": "Ángela Ocando",
+                "mediaStreams": [
+                    dict(kind="SCREEN", consumers=[dict(fileName="ignore")]),
+                    dict(kind="WEBCAM", consumers=[dict(fileName="angela", fileSize=5, kind="video")]),
+                ],
+            },
+            {
+                "clientName": "Aníbal Rojas",
+                "mediaStreams": [
+                    dict(kind="VIDEO", consumers=[dict(fileName="ignore")]),
+                    dict(kind="WEBCAM", consumers=[dict(fileName="anibal", fileSize=5, kind="video")]),
+                ],
+            },
+        ],
+    }
+    source.download_url.return_value = URL + "?test=private-test-value"
+    return source
+
+
+def test_match_recording_prefers_unique_title_and_then_time():
+    first = dict(title="Exact title", timestamp=900)
+    second = dict(title="Other title", timestamp=301)
+    third = dict(title="Another title", timestamp=305)
+    assert archive.match_recording([first, second], "Exact title", 1) is first
+    assert archive.match_recording([first, second, third], "Missing title", 1) is second
+    assert archive.match_recording([first, dict(second, title=first["title"])],
+                                   "Exact title", 1)["timestamp"] == 301
+
+
+def test_match_recording_handles_iso_and_millisecond_timestamps():
+    recording = dict(title="Near", timestamp="2026-12-14T00:01:00Z")
+    assert archive.match_recording([recording], "Missing title", 1797206400000) is recording
+
+
+@pytest.mark.parametrize("recordings,count", [
+    ([dict(title="Other", timestamp=401)], 0),
+    ([dict(title="Exact", timestamp=99), dict(title="Exact", timestamp=101)], 2),
+    ([dict(title="One", timestamp=100), dict(title="Two", timestamp=100)], 2),
+])
+def test_match_recording_rejects_missing_or_ambiguous_recordings(recordings, count):
+    with pytest.raises(SystemExit, match=rf"'Exact'.*{count} candidates"):
+        archive.match_recording(recordings, "Exact", 100)
+
+
+def test_camera_metadata_uses_webcams_and_client_names(camera_source):
+    assert archive.camera_metadata(camera_source.metadata.return_value) == {
+        "angela-ocando": dict(participant="Ángela Ocando", file_name="angela", file_size=5, kind="video"),
+        "anibal-rojas": dict(participant="Aníbal Rojas", file_name="anibal", file_size=5, kind="video"),
+    }
+
+
+def test_camera_metadata_rejects_duplicate_participant_paths(camera_source):
+    metadata = camera_source.metadata.return_value
+    metadata["clients"][1]["clientName"] = "Angela Ocando"
+    with pytest.raises(SystemExit, match="duplicate Restream split camera metadata"):
+        archive.camera_metadata(metadata)
+
+
+def test_acquire_cameras_from_supplied_source(media, camera_source, tmp_path, monkeypatch, capsys):
+    slug = "una-charla-tecnica"
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=slug, plan=False)
+    local = make_camera(tmp_path, slug, "angela-ocando")
+    assert archive.acquire(args, camera_source=camera_source) == 0
+    camera_source.recordings.assert_called_once_with()
+    camera_source.metadata.assert_called_once_with("studio-id")
+    camera_source.download_url.assert_called_once_with("studio-id", "anibal")
+    downloaded = tmp_path / "restream-split" / f"{slug}--anibal-rojas--camera.mkv"
+    assert local.read_bytes() == b"camera"
+    assert downloaded.read_bytes() == b"media"
+
+    manifest = tmp_path / "masters.json"
+    entries = archive.load_manifest(manifest)["masters"]
+    assert len(entries) == 3
+    for entry in entries:
+        imported, restored = entry["split_camera_tracks"]
+        assert imported["file"] == str(local)
+        assert restored == dict(
+            participant="Aníbal Rojas", file=str(downloaded), bytes=5,
+            sha256=hashlib.sha256(b"media").hexdigest(), probe={"duration": 60},
+            expires_at=120, expires_source="event recording", file_name="anibal", kind="video",
+        )
+    marker = b"private-test-value"
+    out, err = capsys.readouterr()
+    assert marker.decode() not in out + err
+    assert all(marker not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
+
+    camera_source.reset_mock()
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    monkeypatch.setattr(archive, "save", forbidden)
+    assert archive.acquire(args, camera_source=camera_source) == 0
+    assert not camera_source.mock_calls
+
+
+def test_camera_source_size_mismatch_preserves_manifest(media, camera_source, tmp_path):
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
+    camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][0]["fileSize"] = 6
+    with pytest.raises(SystemExit, match="Incomplete download or SHA-256 mismatch"):
+        archive.acquire(args, camera_source=camera_source)
+    assert all(not entry["split_camera_tracks"] for entry in archive.load_manifest(tmp_path / "masters.json")["masters"])
+    assert not list((tmp_path / "restream-split").glob("*.mkv"))
+
+
+@pytest.mark.parametrize("operation", ["recordings", "metadata"])
+def test_camera_source_401_blocks_downloads_and_redacts_error(
+        operation, media, camera_source, tmp_path, monkeypatch, capsys):
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
+    marker = "private-test-value"
+    getattr(camera_source, operation).side_effect = urllib.error.HTTPError(URL, 401, marker, {}, None)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    with pytest.raises(SystemExit) as caught:
+        archive.acquire(args, camera_source=camera_source)
+    assert str(caught.value) == "Restream camera source authorization expired. Renew access and rerun acquire."
+    assert marker not in "".join(traceback.format_exception(caught.type, caught.value, caught.tb))
+    out, err = capsys.readouterr()
+    assert marker not in out + err
+    assert not (tmp_path / "masters.json").exists()
+    assert not (tmp_path / "video").exists()
+    assert not (tmp_path / "restream-split").exists()
+
+
+def test_plan_with_camera_source_stays_offline(tmp_path, camera_source, capsys):
+    dest = tmp_path / "new"
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=dest, slug=None, plan=True)
+    assert archive.acquire(args, camera_source=camera_source) == 0
+    assert "Would discover and download split cameras from Restream" in capsys.readouterr().out
+    assert not camera_source.mock_calls
+    assert not dest.exists()
 
 
 def test_acquire_and_offline_recheck(media, cameras, tmp_path, monkeypatch, capsys):
@@ -301,10 +440,12 @@ def test_refuse_non_https(tmp_path):
 
 
 def test_download_error_only_names_the_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(urllib.request, "urlopen", Mock(side_effect=urllib.error.URLError(URL)))
+    url = URL + "?test=private-test-value"
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(side_effect=urllib.error.URLError(url)))
     with pytest.raises(SystemExit) as exc:
-        archive.download(URL, tmp_path / "camera.mkv")
+        archive.download(url, tmp_path / "camera.mkv")
     assert str(exc.value) == "Interrupted download of camera.mkv. Re-run acquire to resume."
+    assert url not in "".join(traceback.format_exception(exc.type, exc.value, exc.tb))
 
 
 @pytest.mark.parametrize("audio,kinds,duration,valid", [
