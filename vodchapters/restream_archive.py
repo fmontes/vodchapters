@@ -132,14 +132,21 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
                 total = int(match[3])
                 digest, mode = file_digest(part), "ab"
             elif r.status == 200:
-                total = int(r.headers.get("Content-Length", 0))
+                content_length = r.headers.get("Content-Length")
+                # The split-camera download endpoint omits Content-Length; the
+                # metadata fileSize is then the expected total to verify.
+                total = int(content_length) if content_length else (expected_size or 0)
                 digest, mode = hashlib.sha256(), "wb"
             else:
                 sys.exit(f"Unexpected Restream status {r.status} for {path.name}")
             if total <= 0:
                 sys.exit(f"Missing Restream download length for {path.name}")
             with part.open(mode) as f:
-                save(state, dict(etag=etag, total=total))
+                if etag:
+                    save(state, dict(etag=etag, total=total))
+                else:
+                    # No ETag means no resume support: never persist an offset.
+                    state.unlink(missing_ok=True)
                 while chunk := r.read(1024 * 1024):
                     f.write(chunk)
                     digest.update(chunk)
@@ -164,7 +171,7 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
                 message += f". Cannot remove {temporary.name}"
         sys.exit(message)
     part.unlink()
-    state.unlink()
+    state.unlink(missing_ok=True)
     if os.environ.get("VODCHAPTERS_RESTREAM_REPORT_DOWNLOADS") == "1":
         print("Downloaded", json.dumps(str(path.resolve())), flush=True)
     return info

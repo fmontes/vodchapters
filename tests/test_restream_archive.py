@@ -45,6 +45,13 @@ def response(body, status=200, **headers):
     return result
 
 
+def lengthless_response(body, status=200, **headers):
+    result = io.BytesIO(body)
+    result.status = status
+    result.headers = dict(headers)
+    return result
+
+
 def make_camera(dest, slug, participant):
     path = dest / "restream-split" / f"{slug}--{participant}--camera.mkv"
     path.parent.mkdir(exist_ok=True)
@@ -510,7 +517,57 @@ def test_no_commit_on_mismatch(partial, monkeypatch, kwargs):
     monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=response(b"media")))
     with pytest.raises(SystemExit, match="SHA-256 mismatch") as exc:
         archive.download(URL, path, **kwargs)
-    assert exc.value.code and not path.exists() and part.exists() and state.exists()
+    assert exc.value.code and not path.exists() and part.exists() and not state.exists()
+
+
+def test_download_without_length_uses_expected_size(tmp_path, monkeypatch):
+    path = tmp_path / "camera.mkv"
+    body = b"media"
+    sha = hashlib.sha256(body).hexdigest()
+    send = Mock(return_value=lengthless_response(body))
+    monkeypatch.setattr(urllib.request, "urlopen", send)
+    monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
+    info = archive.download(URL, path, expected=sha, expected_size=len(body))
+    headers = {k.lower(): v for k, v in send.call_args.args[0].header_items()}
+    assert headers == {"accept-encoding": "identity"}
+    assert path.read_bytes() == body
+    assert info == {"bytes": len(body), "sha256": sha, "probe": {"duration": 1}}
+    assert not path.with_name("camera.mkv.part").exists()
+    assert not path.with_name("camera.mkv.part.json").exists()
+
+
+def test_download_without_length_requires_expected_size(tmp_path, monkeypatch):
+    path = tmp_path / "camera.mkv"
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=lengthless_response(b"media")))
+    monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
+    with pytest.raises(SystemExit, match="Missing Restream download length"):
+        archive.download(URL, path)
+    assert not path.exists()
+
+
+def test_download_without_length_rejects_size_mismatch(tmp_path, monkeypatch):
+    path = tmp_path / "camera.mkv"
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=lengthless_response(b"media")))
+    monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
+    with pytest.raises(SystemExit, match="Incomplete download or SHA-256 mismatch"):
+        archive.download(URL, path, expected_size=6)
+    assert not path.exists()
+
+
+def test_download_without_etag_discards_stale_resume_state(tmp_path, monkeypatch):
+    path = tmp_path / "camera.mkv"
+    part = tmp_path / "camera.mkv.part"
+    state = tmp_path / "camera.mkv.part.json"
+    part.write_bytes(b"abc")
+    archive.save(state, {"etag": "v1", "total": 6})
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        Mock(return_value=lengthless_response(b"media")))
+    monkeypatch.setattr(archive, "probe", lambda *args: {"duration": 1})
+    monkeypatch.setattr(archive, "save", Mock(wraps=archive.save))
+    archive.download(URL, path, expected_size=5)
+    assert path.read_bytes() == b"media"
+    assert not part.exists() and not state.exists()
+    archive.save.assert_not_called()
 
 
 def test_download_preserves_existing_master(tmp_path, monkeypatch):
