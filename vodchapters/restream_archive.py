@@ -158,6 +158,8 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
         sys.exit(message)
     part.unlink()
     state.unlink()
+    if os.environ.get("VODCHAPTERS_RESTREAM_REPORT_DOWNLOADS") == "1":
+        print("Downloaded", json.dumps(str(path.resolve())), flush=True)
     return info
 
 

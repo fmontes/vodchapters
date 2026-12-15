@@ -7,6 +7,7 @@ import subprocess
 import traceback
 import urllib.error
 import urllib.request
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -97,6 +98,17 @@ def camera_source():
     }
     source.download_url.return_value = URL + "?test=private-test-value"
     return source
+
+
+def test_download_reporting_counts_transfers_only(monkeypatch, capsys, media, cameras):
+    monkeypatch.setenv("VODCHAPTERS_RESTREAM_REPORT_DOWNLOADS", "1")
+    command = COMMAND + ["--slug", "una-charla-tecnica"]
+    assert restream.main(command) == 0
+    transfers = [json.loads(line.removeprefix("Downloaded ")) for line in capsys.readouterr().out.splitlines()
+                 if line.startswith("Downloaded ")]
+    assert {Path(path).name for path in transfers} == {"42-audio.m4a", "42-primary.mp4", "42-secondary.mp4"}
+    assert restream.main(command) == 0
+    assert "Downloaded " not in capsys.readouterr().out
 
 
 def test_match_recording_prefers_unique_title_and_then_time():

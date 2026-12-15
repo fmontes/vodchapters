@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -355,10 +357,80 @@ def check_transcripts() -> int:
     return 2
 
 
+def read_events(limit: int) -> list[dict]:
+    token = refresh_access_token()
+    events = api_json(f"/v2/user/events/history?page=1&limit={limit}", token)["items"]
+    result = []
+    for event in events:
+        started = event["startedAt"]
+        iso = (datetime.datetime.fromtimestamp(started, datetime.timezone.utc)
+               .isoformat().replace("+00:00", "Z")) if started is not None else None
+        result.append(dict(id=event["id"], title=event["title"], status=event["status"],
+                           startedAt=started, startedAtIso=iso))
+    return sorted(result, key=lambda event: (event["startedAt"] is not None,
+                                             event["startedAt"]), reverse=True)
+
+
+def read_recordings(event_id: str) -> dict:
+    token = refresh_access_token()
+    payload = api_json(f"/v2/user/events/{event_id}/recordings", token)
+    groups = ("primaryVideos", "secondaryVideos", "audio")
+    if not isinstance(payload, dict) or not any(group in payload for group in groups):
+        raise ValueError("Missing recording groups")
+    return {"eventId": event_id, **{
+        group: [dict(fileName=item["fileName"], expiresAt=item["expiresAt"])
+                for item in payload.get(group, [])]
+        for group in groups
+    }}
+
+
+def read_command(args) -> int:
+    event_id = None
+    if args.command == "recordings":
+        try:
+            event_id = str(uuid.UUID(args.event_id))
+        except ValueError:
+            print("Expected a Restream event UUID.", file=sys.stderr)
+            return 2
+    try:
+        result = read_recordings(event_id) if event_id else read_events(args.limit)
+    except Exception as exc:
+        # API/transport errors can contain response bodies or signed URLs.
+        if event_id and (getattr(exc, "code", None) == 404
+                         or str(exc) == "Restream returned HTTP 404"):
+            message = f"Unknown Restream event {event_id}."
+        else:
+            message = f"Restream {args.command} request failed; check OAuth and event availability."
+        print(message, file=sys.stderr)
+        return 2
+    if not args.text:
+        print(json.dumps(result, ensure_ascii=False))
+    elif event_id:
+        print(f"Event {event_id}")
+        print("Kind\tFile\tExpires")
+        for group in ("primaryVideos", "secondaryVideos", "audio"):
+            for item in result[group]:
+                print(f"{group}\t{item['fileName']}\t{item['expiresAt']}")
+    else:
+        print("Started (UTC)\tStatus\tEvent ID\tTitle")
+        for event in result:
+            print(f"{event['startedAtIso'] or '-'}\t{event['status']}\t{event['id']}\t{event['title']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--authorize", action="store_true")
     commands = parser.add_subparsers(dest="command")
+    events = commands.add_parser("events", help="List recent events newest first")
+    events.add_argument("--limit", type=int, default=10)
+    recordings = commands.add_parser("recordings", help="List an event's recording files")
+    recordings.add_argument("--event-id", required=True)
+    for command in (events, recordings):
+        output = command.add_mutually_exclusive_group()
+        output.add_argument("--json", dest="text", action="store_false", help="Emit JSON (default)")
+        output.add_argument("--text", action="store_true", help="Print a readable table")
+        command.set_defaults(text=False)
     acquire = commands.add_parser("acquire", help="Verify or restore event recordings and cameras")
     acquire.add_argument("--dest", type=Path, help="Archive directory")
     acquire.add_argument("--event-id", required=True)
@@ -373,6 +445,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.command:
         return check_transcripts()
+    if args.command == "events" and args.limit < 1:
+        events.error("--limit must be positive")
+    if args.command in ("events", "recordings"):
+        return read_command(args)
 
     from . import restream_archive
     try:

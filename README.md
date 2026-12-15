@@ -85,6 +85,13 @@ Without Restream every video uses the audio path.
 
 ### Archive Restream recordings
 
+Use `events` to list recent events newest first and `recordings` to check which files Restream has for an event. Both commands return JSON by default and accept `--text` for a table. Recording metadata includes filenames and expiry times.
+
+```bash
+.venv/bin/python -m vodchapters.restream events --limit 10
+.venv/bin/python -m vodchapters.restream recordings --event-id 25741782-c7cb-4e28-aa01-13a9d903faad
+```
+
 Run the Restream module on its own to check OAuth refresh and fetch an available transcript. Use `acquire` to archive an event by its Restream UUID. Preview the local files first.
 
 ```bash
