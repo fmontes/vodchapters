@@ -29,6 +29,13 @@ def destination(dest=None) -> Path:
                 "~/Developer/business/ocorres/clips/masters").expanduser().resolve()
 
 
+HANDLE_SUFFIX = re.compile(r"\s*-\s*@\S+\s*$")
+
+
+def participant_name(name: str) -> str:
+    return HANDLE_SUFFIX.sub("", name).strip()
+
+
 def slugify(s: str) -> str:
     clean = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
     return re.sub("[^a-z0-9]+", "-", clean).strip("-")
@@ -198,7 +205,7 @@ def index_entries(entries):
         # The same camera list is repeated on each recording.
         seen = set()
         for cam in entry.get("split_camera_tracks", []):
-            key = slugify(cam["participant"])
+            key = slugify(participant_name(cam["participant"]))
             if not key or key in seen:
                 sys.exit("Duplicate or empty camera participant in masters.json")
             seen.add(key)
@@ -265,18 +272,22 @@ def camera_metadata(metadata: dict) -> dict:
     tracks = {}
     try:
         for client in metadata["clients"]:
+            participant = participant_name(client["clientName"])
+            key = slugify(participant)
             for stream in client["mediaStreams"]:
                 if stream["kind"] != "WEBCAM":
                     continue
-                for consumer in stream["consumers"]:
-                    participant = client["clientName"]
-                    key = slugify(participant)
-                    file_name, file_size = consumer["fileName"], consumer["fileSize"]
-                    if (not key or key in tracks or not isinstance(file_name, str) or not file_name
-                            or type(file_size) is not int or file_size <= 0):
-                        sys.exit("Unexpected or duplicate Restream split camera metadata.")
-                    tracks[key] = dict(participant=participant, file_name=file_name,
-                                       file_size=file_size, kind=consumer["kind"])
+                videos = [consumer for consumer in stream["consumers"]
+                          if consumer.get("kind") == "video"]
+                if len(videos) != 1:
+                    sys.exit("Unexpected or duplicate Restream split camera metadata.")
+                consumer = videos[0]
+                file_name, file_size = consumer["fileName"], consumer["fileSize"]
+                if (not key or key in tracks or not isinstance(file_name, str) or not file_name
+                        or type(file_size) is not int or file_size <= 0):
+                    sys.exit("Unexpected or duplicate Restream split camera metadata.")
+                tracks[key] = dict(participant=participant, file_name=file_name,
+                                   file_size=file_size, kind=consumer["kind"])
     except (AttributeError, KeyError, TypeError):
         sys.exit("Unexpected Restream split camera metadata.")
     return tracks

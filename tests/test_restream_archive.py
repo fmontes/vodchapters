@@ -81,17 +81,23 @@ def camera_source():
     source.metadata.return_value = {
         "clients": [
             {
-                "clientName": "Ángela Ocando",
+                "clientName": "Angela Ocando",
                 "mediaStreams": [
                     dict(kind="SCREEN", consumers=[dict(fileName="ignore")]),
-                    dict(kind="WEBCAM", consumers=[dict(fileName="angela", fileSize=5, kind="video")]),
+                    dict(kind="WEBCAM", consumers=[
+                        dict(fileName="angela.opus", fileSize=3, kind="audio"),
+                        dict(fileName="angela", fileSize=5, kind="video"),
+                    ]),
                 ],
             },
             {
-                "clientName": "Aníbal Rojas",
+                "clientName": "Aníbal Rojas - @anibal",
                 "mediaStreams": [
                     dict(kind="VIDEO", consumers=[dict(fileName="ignore")]),
-                    dict(kind="WEBCAM", consumers=[dict(fileName="anibal", fileSize=5, kind="video")]),
+                    dict(kind="WEBCAM", consumers=[
+                        dict(fileName="anibal", fileSize=5, kind="video"),
+                        dict(fileName="anibal.opus", fileSize=3, kind="audio"),
+                    ]),
                 ],
             },
         ],
@@ -150,9 +156,39 @@ def test_match_recording_rejects_missing_or_ambiguous_recordings(recordings, cou
 
 def test_camera_metadata_uses_webcams_and_client_names(camera_source):
     assert archive.camera_metadata(camera_source.metadata.return_value) == {
-        "angela-ocando": dict(participant="Ángela Ocando", file_name="angela", file_size=5, kind="video"),
+        "angela-ocando": dict(participant="Angela Ocando", file_name="angela", file_size=5, kind="video"),
         "anibal-rojas": dict(participant="Aníbal Rojas", file_name="anibal", file_size=5, kind="video"),
     }
+
+
+@pytest.mark.parametrize("client_name,key,participant", [
+    ("Aníbal Rojas - @anibal", "anibal-rojas", "Aníbal Rojas"),
+    ("Angela Ocando", "angela-ocando", "Angela Ocando"),
+    ("Freddy Montes - @fmontes", "freddy-montes", "Freddy Montes"),
+])
+def test_camera_metadata_strips_handle_suffix(client_name, key, participant):
+    metadata = {"clients": [{
+        "clientName": client_name,
+        "mediaStreams": [dict(kind="WEBCAM", consumers=[
+            dict(fileName="camera.opus", fileSize=3, kind="audio"),
+            dict(fileName="camera.mkv", fileSize=5, kind="video"),
+        ])],
+    }]}
+    assert archive.camera_metadata(metadata) == {
+        key: dict(participant=participant, file_name="camera.mkv", file_size=5, kind="video"),
+    }
+
+
+def test_camera_metadata_rejects_ambiguous_video_consumers():
+    metadata = {"clients": [{
+        "clientName": "Angela Ocando",
+        "mediaStreams": [dict(kind="WEBCAM", consumers=[
+            dict(fileName="one.mkv", fileSize=5, kind="video"),
+            dict(fileName="two.mkv", fileSize=5, kind="video"),
+        ])],
+    }]}
+    with pytest.raises(SystemExit, match="duplicate Restream split camera metadata"):
+        archive.camera_metadata(metadata)
 
 
 def test_camera_metadata_rejects_duplicate_participant_paths(camera_source):
@@ -222,14 +258,14 @@ def test_fresh_event_is_resolved_before_the_camera_source(media, camera_source, 
     entries = archive.load_manifest(tmp_path / "masters.json")["masters"]
     assert {entry["role"] for entry in entries} == set(archive.ROLES)
     assert [camera["participant"] for camera in entries[0]["split_camera_tracks"]] == [
-        "Ángela Ocando", "Aníbal Rojas"]
+        "Angela Ocando", "Aníbal Rojas"]
     downloaded = tmp_path / "restream-split" / f"{slug}--anibal-rojas--camera.mkv"
     assert downloaded.read_bytes() == b"media"
 
 
 def test_camera_source_size_mismatch_preserves_manifest(media, camera_source, tmp_path):
     args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
-    camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][0]["fileSize"] = 6
+    camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][1]["fileSize"] = 6
     with pytest.raises(SystemExit, match="Incomplete download or SHA-256 mismatch"):
         archive.acquire(args, camera_source=camera_source)
     assert all(not entry["split_camera_tracks"] for entry in archive.load_manifest(tmp_path / "masters.json")["masters"])
