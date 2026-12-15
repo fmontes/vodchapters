@@ -115,15 +115,27 @@ def test_match_recording_prefers_unique_title_and_then_time():
     first = dict(title="Exact title", timestamp=900)
     second = dict(title="Other title", timestamp=301)
     third = dict(title="Another title", timestamp=305)
-    assert archive.match_recording([first, second], "Exact title", 1) is first
-    assert archive.match_recording([first, second, third], "Missing title", 1) is second
+    assert archive.match_recording([first, second], EVENT, "Exact title", 1) is first
+    assert archive.match_recording([first, second, third], EVENT, "Missing title", 1) is second
     assert archive.match_recording([first, dict(second, title=first["title"])],
-                                   "Exact title", 1)["timestamp"] == 301
+                                   EVENT, "Exact title", 1)["timestamp"] == 301
+
+
+def test_match_recording_prefers_event_id_over_title_and_time():
+    live = dict(user_id=3885719, event_id=EVENT,
+                suid="3885719-179729281357339157", timestamp=1797292814,
+                expires_at=1798588814)
+    other = dict(event_id="22222222-2222-2222-2222-222222222222",
+                 suid="other", timestamp=1797292815, expires_at=1798588815)
+    assert archive.match_recording([other, live], EVENT, "Missing title", 1797292814) is live
+    with pytest.raises(SystemExit, match="2 candidates"):
+        archive.match_recording([dict(live, suid="a"), dict(live, suid="b")],
+                                EVENT, "Missing title", 1797292814)
 
 
 def test_match_recording_handles_iso_and_millisecond_timestamps():
     recording = dict(title="Near", timestamp="2026-12-14T00:01:00Z")
-    assert archive.match_recording([recording], "Missing title", 1797206400000) is recording
+    assert archive.match_recording([recording], EVENT, "Missing title", 1797206400000) is recording
 
 
 @pytest.mark.parametrize("recordings,count", [
@@ -133,7 +145,7 @@ def test_match_recording_handles_iso_and_millisecond_timestamps():
 ])
 def test_match_recording_rejects_missing_or_ambiguous_recordings(recordings, count):
     with pytest.raises(SystemExit, match=rf"'Exact'.*{count} candidates"):
-        archive.match_recording(recordings, "Exact", 100)
+        archive.match_recording(recordings, EVENT, "Exact", 100)
 
 
 def test_camera_metadata_uses_webcams_and_client_names(camera_source):

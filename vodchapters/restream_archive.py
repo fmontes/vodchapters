@@ -239,14 +239,19 @@ def timestamp_seconds(value):
     return seconds / 1000 if abs(seconds) >= 100_000_000_000 else seconds
 
 
-def match_recording(recordings, title, started_at) -> dict:
-    title_matches = [recording for recording in recordings if recording.get("title") == title]
+def match_recording(recordings, event_id, title, started_at) -> dict:
+    event_matches = [recording for recording in recordings
+                     if recording.get("event_id") == event_id]
+    if len(event_matches) == 1:
+        return event_matches[0]
+    candidates = event_matches if event_matches else recordings
+    title_matches = [recording for recording in candidates if recording.get("title") == title]
     if len(title_matches) == 1:
         return title_matches[0]
 
     started = timestamp_seconds(started_at)
     nearby = []
-    for recording in title_matches or recordings:
+    for recording in title_matches or candidates:
         distance = abs(timestamp_seconds(recording.get("timestamp")) - started)
         if distance <= 300:
             nearby.append((distance, recording))
@@ -438,7 +443,8 @@ def acquire(args, *, camera_source=None) -> int:
 
         remote_tracks = download_url = camera_expires = None
         if camera_source is not None and (not cameras or expected - known.keys()):
-            split_recording = match_recording(camera_request(camera_source.recordings), target["title"],
+            split_recording = match_recording(camera_request(camera_source.recordings), event,
+                                              target["title"],
                                               target.get("startedAt", target.get("started_at")))
             suid = split_recording.get("suid")
             camera_expires = split_recording.get("expiresAt")
