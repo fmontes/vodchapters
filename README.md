@@ -108,9 +108,9 @@ Omit `--plan` and `acquire` also downloads each participant's isolated camera fr
 
 The Chrome session is opened lazily, on the first camera request, so `--plan` never touches Chrome, the Keychain or the network.
 
-macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain: approve it once and choose **Always Allow** so later runs are silent. The read also only works from your logged-in GUI session — a launchd `LaunchAgent` under `gui/$UID` works, a background daemon does not, and `security` then fails with `errSecInteractionNotAllowed` (36) even for an item you already approved. When either requirement is unmet, `acquire` stops with one line asking you to approve the prompt and rerun from the GUI session.
+macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain. Approve it once and choose **Always Allow** so later runs are silent. The read requires your logged-in GUI session, such as a launchd `LaunchAgent` under `gui/$UID`. In a background daemon, `security` fails with `errSecInteractionNotAllowed` (36) even for an item you already approved. `acquire` verifies or restores the event recordings and writes `masters.json` before trying the camera source. If that source is unavailable and there are no local split-camera files for the event, `acquire` prints one actionable line to stderr and exits with code `3`. The weekly runner treats code `3` as **cameras pending**.
 
-If the session has expired, `acquire` stops with `Restream camera source authorization expired. Renew access and rerun acquire.` Sign in once at <https://restream.io> in Chrome, then rerun. When Chrome holds no Restream session at all, the message names the profile it looked at and asks you to sign in once at <https://restream.io> in Chrome.
+If the camera source rejects the session as expired, `acquire` reports `Restream camera source authorization expired. Renew access and rerun acquire.` Sign in once at <https://restream.io> in Chrome, then rerun. When Chrome holds no Restream session at all, the message names the profile it looked at and asks you to sign in through Chrome.
 
 Cookie values, the Keychain password, access tokens and signed download URLs are never printed, logged or persisted; download URLs live in memory for the transfer only.
 

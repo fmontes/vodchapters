@@ -22,6 +22,7 @@ from pathlib import Path
 from . import restream
 
 ROLES = {"audio": "audio", "primary": "primaryVideos", "secondary": "secondaryVideos"}
+CAMERAS_PENDING = 3
 
 
 def destination(dest=None) -> Path:
@@ -312,12 +313,15 @@ def camera_metadata(metadata: dict) -> dict:
     return tracks
 
 
-def camera_request(operation, *args):
+def camera_request(operation, *args, preserve_runtime_error=False):
     try:
         return operation(*args)
     except urllib.error.HTTPError as error:
         if error.code == 401:
             raise SystemExit("Restream camera source authorization expired. Renew access and rerun acquire.") from None
+    except RuntimeError:
+        if preserve_runtime_error:
+            raise
     except Exception:
         pass
     sys.exit("Restream split camera request failed. Rerun acquire to retry.")
@@ -470,23 +474,36 @@ def acquire(args, *, camera_source=None) -> int:
                 paths = local_cameras(dest / "restream-split", slug)
             if not slug:
                 sys.exit("Supply a kebab-case slug with --slug")
+            restore_recordings(manifest, data, event, target, recordings, missing, refs, slug, args.date)
+        save_manifest(manifest, data)
 
         remote_tracks = download_url = camera_expires = None
+        camera_problem = None
         if camera_source is not None and (not cameras or expected - known.keys()):
-            split_recording = match_recording(camera_request(camera_source.recordings), event,
-                                              target["title"],
-                                              target.get("startedAt", target.get("started_at")))
-            suid = split_recording.get("suid")
-            camera_expires = split_recording.get("expiresAt", split_recording.get("expires_at"))
-            if not isinstance(suid, str) or not suid or camera_expires is None:
-                sys.exit("Unexpected Restream split camera recording metadata.")
-            remote_tracks = camera_metadata(camera_request(camera_source.metadata, suid))
-            if not (known or paths or remote_tracks) or expected - known.keys() - paths.keys() - remote_tracks.keys():
-                sys.exit("Restream split camera metadata is missing the expected tracks.")
-            download_url = partial(camera_source.download_url, suid)
+            try:
+                split_recording = match_recording(
+                    camera_request(camera_source.recordings, preserve_runtime_error=True),
+                    event, target["title"], target.get("startedAt", target.get("started_at")))
+                suid = split_recording.get("suid")
+                camera_expires = split_recording.get("expiresAt", split_recording.get("expires_at"))
+                if not isinstance(suid, str) or not suid or camera_expires is None:
+                    sys.exit("Unexpected Restream split camera recording metadata.")
+                remote_tracks = camera_metadata(camera_request(
+                    camera_source.metadata, suid, preserve_runtime_error=True))
+                download_url = partial(camera_source.download_url, suid)
+            except (RuntimeError, SystemExit) as error:
+                camera_problem = str(error)
+                remote_tracks = download_url = camera_expires = None
+            else:
+                if (not (known or paths or remote_tracks)
+                        or expected - known.keys() - paths.keys() - remote_tracks.keys()):
+                    sys.exit("Restream split camera metadata is missing the expected tracks.")
 
-        if missing:
-            restore_recordings(manifest, data, event, target, recordings, missing, refs, slug, args.date)
+        if camera_problem is not None and not paths:
+            save_manifest(manifest, data)
+            message = re.sub(r"https?://\S+", "[URL omitted]", camera_problem, flags=re.IGNORECASE)
+            print(" ".join(message.splitlines()), file=sys.stderr)
+            return CAMERAS_PENDING
 
         audio = refs["audio"]
         expires = (camera_expires if remote_tracks is not None else

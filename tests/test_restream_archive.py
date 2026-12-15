@@ -251,6 +251,8 @@ def test_fresh_event_is_resolved_before_the_camera_source(media, camera_source, 
 
     def recordings():
         calls.append("recordings")
+        entries = archive.load_manifest(tmp_path / "masters.json")["masters"]
+        assert {entry["role"] for entry in entries} == set(archive.ROLES)
         return [dict(user_id=3885719, event_id=EVENT, suid="studio-id",
                      timestamp=43, expires_at=120)]
 
@@ -270,6 +272,75 @@ def test_fresh_event_is_resolved_before_the_camera_source(media, camera_source, 
     assert downloaded.read_bytes() == b"media"
 
 
+def test_keychain_denial_archives_recordings_and_allows_camera_retry(
+        media, camera_source, tmp_path, monkeypatch, capsys):
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
+    message = (
+        "Could not read the Chrome Safe Storage key from the macOS Keychain. Choose "
+        '\u201cAlways Allow\u201d when Chrome Safe Storage asks for approval, and run this '
+        "from your logged-in GUI session (for example a launchd LaunchAgent under gui/$UID) "
+        "rather than a background daemon, then rerun acquire.")
+    camera_source.recordings.side_effect = RuntimeError(message)
+
+    assert archive.acquire(args, camera_source=camera_source) == archive.CAMERAS_PENDING == 3
+    camera_source.metadata.assert_not_called()
+    camera_source.download_url.assert_not_called()
+    manifest = tmp_path / "masters.json"
+    entries = archive.load_manifest(manifest)["masters"]
+    assert len(entries) == 3
+    assert {entry["role"] for entry in entries} == set(archive.ROLES)
+    assert all(entry["event_id"] == EVENT and entry["split_camera_tracks"] == [] for entry in entries)
+    assert all(archive.local_path(tmp_path, entry).read_bytes() == b"media" for entry in entries)
+    directory = tmp_path / "restream-split"
+    assert not directory.exists()
+    out, err = capsys.readouterr()
+    assert err.splitlines() == [message]
+    assert "Always Allow" in err and "GUI session" in err
+    assert "private-test-value" not in out + err and "://" not in out + err
+
+    camera_source.recordings.side_effect = None
+    monkeypatch.setattr(archive, "recording_api", forbidden)
+    assert archive.acquire(args, camera_source=camera_source) == 0
+    out, err = capsys.readouterr()
+    assert out.count("Verified ") == 3 and err == ""
+    restored = archive.load_manifest(manifest)["masters"]
+    assert len(restored) == len(entries)
+    for entry, original in zip(restored, entries):
+        tracks = entry["split_camera_tracks"]
+        assert [track["participant"] for track in tracks] == ["Angela Ocando", "Aníbal Rojas"]
+        assert all(archive.local_path(tmp_path, track).read_bytes() == b"media" for track in tracks)
+        assert dict(entry, split_camera_tracks=[]) == original
+    assert len(list(directory.glob("*.mkv"))) == 2
+
+
+def test_camera_source_failure_allows_local_import(media, camera_source, cameras, tmp_path, capsys):
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
+    camera_source.metadata.side_effect = RuntimeError("Restream camera source unavailable.")
+
+    assert archive.acquire(args, camera_source=camera_source) == 0
+    entries = archive.load_manifest(tmp_path / "masters.json")["masters"]
+    assert len(entries) == 3
+    for entry in entries:
+        assert [track["file"] for track in entry["split_camera_tracks"]] == list(map(str, cameras))
+        assert {track["expires_at"] for track in entry["split_camera_tracks"]} == {99}
+    camera_source.download_url.assert_not_called()
+    assert capsys.readouterr().err == ""
+
+
+def test_camera_source_missing_expected_tracks_is_a_hard_failure(media, camera_source, tmp_path):
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
+    inventory = tmp_path / ".state" / f"{EVENT}-cameras.json"
+    inventory.parent.mkdir()
+    inventory.write_text(json.dumps(["missing-guest"]))
+
+    with pytest.raises(SystemExit, match=r"^Restream split camera metadata is missing the expected tracks\.$"):
+        archive.acquire(args, camera_source=camera_source)
+    entries = archive.load_manifest(tmp_path / "masters.json")["masters"]
+    assert len(entries) == 3
+    assert all(not entry["split_camera_tracks"] for entry in entries)
+    camera_source.download_url.assert_not_called()
+
+
 def test_camera_source_size_mismatch_preserves_manifest(media, camera_source, tmp_path):
     args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
     camera_source.metadata.return_value["clients"][0]["mediaStreams"][1]["consumers"][1]["fileSize"] = 4
@@ -280,21 +351,39 @@ def test_camera_source_size_mismatch_preserves_manifest(media, camera_source, tm
 
 
 @pytest.mark.parametrize("operation", ["recordings", "metadata"])
-def test_camera_source_401_blocks_downloads_and_redacts_error(
-        operation, media, camera_source, tmp_path, monkeypatch, capsys):
+def test_camera_source_401_blocks_camera_downloads_and_redacts_error(
+        operation, media, camera_source, tmp_path, capsys):
     args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
     marker = "private-test-value"
     getattr(camera_source, operation).side_effect = urllib.error.HTTPError(URL, 401, marker, {}, None)
-    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
-    with pytest.raises(SystemExit) as caught:
-        archive.acquire(args, camera_source=camera_source)
-    assert str(caught.value) == "Restream camera source authorization expired. Renew access and rerun acquire."
-    assert marker not in "".join(traceback.format_exception(caught.type, caught.value, caught.tb))
+
+    assert archive.acquire(args, camera_source=camera_source) == archive.CAMERAS_PENDING
     out, err = capsys.readouterr()
+    assert err.splitlines() == ["Restream camera source authorization expired. Renew access and rerun acquire."]
     assert marker not in out + err
-    assert not (tmp_path / "masters.json").exists()
-    assert not (tmp_path / "video").exists()
+    entries = archive.load_manifest(tmp_path / "masters.json")["masters"]
+    assert {entry["role"] for entry in entries} == set(archive.ROLES)
+    camera_source.download_url.assert_not_called()
     assert not (tmp_path / "restream-split").exists()
+
+
+def test_acquire_rejects_manifest_changed_during_lock(tmp_path, camera_source, monkeypatch):
+    args = SimpleNamespace(event_id=EVENT, date=None, dest=tmp_path, slug=None, plan=False)
+    manifest = tmp_path / "masters.json"
+    data = archive.load_manifest(manifest)
+    updated = dict(data, note="Updated by another acquire")
+    flock = archive.fcntl.flock
+
+    def lock_and_update(lock, operation):
+        flock(lock, operation)
+        archive.save(manifest, updated)
+
+    monkeypatch.setattr(archive.fcntl, "flock", lock_and_update)
+    monkeypatch.setattr(archive, "recording_api", forbidden)
+    with pytest.raises(SystemExit, match=r"^Archive changed during checks\. Retry acquire\.$"):
+        archive.acquire(args, camera_source=camera_source)
+    assert archive.load_manifest(manifest) == updated
+    assert not camera_source.mock_calls
 
 
 def test_plan_with_camera_source_stays_offline(tmp_path, camera_source, capsys):
