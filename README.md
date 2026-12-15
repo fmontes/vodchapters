@@ -104,11 +104,19 @@ Run the Restream module on its own to check OAuth refresh and fetch an available
 
 Omit `--plan` and `acquire` also downloads each participant's isolated camera from Restream. The event recordings use the configured OAuth grant; the split cameras use the Restream session in your Chrome profile.
 
-**Split cameras from the Chrome session.** No browser is launched. `acquire` copies Chrome's cookie store — `~/Library/Application Support/Google/Chrome/Default`, or `VODCHAPTERS_CHROME_PROFILE` if set — reads only the `restream.io` rows from that throwaway copy, decrypts them in memory with the system `openssl` tool and a key it reads from the login Keychain, and keeps cookies and access tokens on the running process. Nothing but the archive is written to disk. Chrome's own cookie file is never modified.
+**Split cameras from the Chrome session.** No browser is launched. `acquire` copies Chrome's cookie store — `~/Library/Application Support/Google/Chrome/Default`, or `VODCHAPTERS_CHROME_PROFILE` if set — reads only the `restream.io` rows from that throwaway copy, decrypts them in memory with the system `openssl` tool and a key it reads from the login Keychain, and keeps cookies and access tokens on the running process. Nothing but the archive is written to disk; the cron's session cache is written only by the import command below. Chrome's own cookie file is never modified.
 
 The Chrome session is opened lazily, on the first camera request, so `--plan` never touches Chrome, the Keychain or the network.
 
 macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain. Approve it once and choose **Always Allow** so later runs are silent. The read requires your logged-in GUI session, such as a launchd `LaunchAgent` under `gui/$UID`. In a background daemon, `security` fails with `errSecInteractionNotAllowed` (36) even for an item you already approved. `acquire` verifies or restores the event recordings and writes `masters.json` before trying the camera source. If that source is unavailable and there are no local split-camera files for the event, `acquire` prints one actionable line to stderr and exits with code `3`. The weekly runner treats code `3` as **cameras pending**.
+
+**The cache the cron uses.** The weekly run does not execute in your GUI session, so it cannot read that Keychain item (`security` exits 36 there). Import the session once from a GUI terminal — Terminal.app or a Herdr terminal — instead:
+
+```bash
+.venv/bin/python -m vodchapters.restream web-session-cache
+```
+
+That decrypts the same cookies from Chrome and writes only `refreshToken` and `refreshXsrfToken`, with their expiry, to `data/restream_web_session.json` (mode 0600). `acquire` still tries the Keychain first and falls back to this cache when the Keychain is unreadable; after a refresh it rewrites the cache when Restream rotates the refresh token. The cache holds no access token and no download URL. `web-session-cache --status` prints the cookie names and expiry without reading Chrome, the Keychain or the network. The cache *is* the cron's session: when the refresh token expires, sign in at <https://restream.io> in Chrome and rerun the import from the GUI session.
 
 If the camera source rejects the session as expired, `acquire` reports `Restream camera source authorization expired. Renew access and rerun acquire.` Sign in once at <https://restream.io> in Chrome, then rerun. When Chrome holds no Restream session at all, the message names the profile it looked at and asks you to sign in through Chrome.
 
@@ -241,6 +249,7 @@ Transcripts live in the shared podcast data root at `~/Developer/business/ocorre
 | `chapters/VIDEO_ID.json` | The chapters, plus `shift_seconds`, the offset `shift` has applied to them. |
 | `state.sqlite3` | One row per video: `pending`, `completed`, `failed` or `blocked`, the stage it reached, and the error. |
 | `restream_token.json` | The Restream login. |
+| `restream_web_session.json` | The Chrome Restream session cache (0600) that the weekly run uses for split cameras. |
 
 ## Development
 

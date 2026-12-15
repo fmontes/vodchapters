@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import time
 import urllib.error
 
 import pytest
@@ -44,6 +45,12 @@ def make_store(path, rows) -> None:
 @pytest.fixture(autouse=True)
 def fake_keychain(monkeypatch):
     monkeypatch.setattr(restream, "chrome_safe_storage_password", lambda: PASSWORD)
+
+
+@pytest.fixture(autouse=True)
+def isolated_session_cache(monkeypatch, tmp_path):
+    # No test may read or write the real data/restream_web_session.json.
+    monkeypatch.setattr(restream, "SESSION_PATH", tmp_path / "restream_web_session.json")
 
 
 class Headers:
@@ -310,3 +317,166 @@ def test_main_reports_a_session_error_without_a_traceback(monkeypatch, capsys):
     assert str(caught.value) == message
     out, err = capsys.readouterr()
     assert "Traceback" not in out + err
+
+
+def chrome_time(seconds):
+    """Chrome stores cookie expiry as microseconds since 1601-01-01 UTC."""
+    return int((seconds + 11644473600) * 1_000_000)
+
+
+def make_store_with_expiry(path, rows):
+    path.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path / "Cookies")
+    connection.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, "
+                       "encrypted_value BLOB, expires_utc INTEGER)")
+    connection.executemany("INSERT INTO cookies VALUES (?, ?, ?, ?)", rows)
+    connection.commit()
+    connection.close()
+
+
+def write_cache(cookies=None, expires_at="fresh"):
+    payload = {
+        "cookies": cookies if cookies is not None else {
+            "refreshToken": "refresh-marker", "refreshXsrfToken": XRST},
+        "expires_at": time.time() + 86400 if expires_at == "fresh" else expires_at,
+        "imported_at": int(time.time()),
+    }
+    restream.SESSION_PATH.write_text(json.dumps(payload))
+    return restream.SESSION_PATH
+
+
+def test_save_web_session_caches_only_session_cookies_at_0600():
+    restream.save_web_session(
+        {"refreshToken": "refresh-marker", "refreshXsrfToken": XRST,
+         "accessToken": "access-marker"}, 1900000000)
+    path = restream.SESSION_PATH
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    payload = json.loads(path.read_text())
+    assert payload["cookies"] == {"refreshToken": "refresh-marker", "refreshXsrfToken": XRST}
+    assert payload["expires_at"] == 1900000000
+
+
+def test_web_session_falls_back_to_the_cache_when_the_keychain_is_denied(monkeypatch):
+    def denied():
+        raise RuntimeError("Could not read the Chrome Safe Storage key from the macOS Keychain.")
+
+    monkeypatch.setattr(restream, "chrome_cookies", denied)
+    write_cache()
+    calls = []
+    monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, session_routes()))
+    session = restream.WebSession()
+    assert session.recordings()[0]["suid"] == "studio-id"
+    assert calls[0][1]["cookie"] == f"refreshToken=refresh-marker; refreshXsrfToken={XRST}"
+
+
+def test_web_session_prefers_chrome_over_the_cache(monkeypatch):
+    write_cache()
+    monkeypatch.setattr(restream, "chrome_cookies",
+                        lambda *args, **kwargs: {"refreshToken": "chrome-marker"})
+    calls = []
+    monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, session_routes()))
+    restream.WebSession().refresh()
+    assert calls[0][1]["cookie"] == "refreshToken=chrome-marker"
+
+
+def test_web_session_names_the_import_command_when_the_cache_is_missing(monkeypatch):
+    monkeypatch.setattr(restream, "chrome_cookies",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("denied")))
+    session = restream.WebSession()
+    with pytest.raises(RuntimeError) as caught:
+        session.recordings()
+    message = str(caught.value)
+    assert "No Restream web session cache" in message
+    assert str(restream.SESSION_PATH) in message
+    assert "web-session-cache" in message
+
+
+def test_web_session_rejects_an_expired_cache(monkeypatch):
+    monkeypatch.setattr(restream, "chrome_cookies",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("denied")))
+    write_cache(expires_at=time.time() - 60)
+    with pytest.raises(RuntimeError) as caught:
+        restream.WebSession().recordings()
+    message = str(caught.value)
+    assert "expired" in message
+    assert "Sign in at restream.io" in message
+    assert "web-session-cache" in message
+
+
+def test_refresh_rotation_updates_the_cache(monkeypatch):
+    monkeypatch.setattr(restream, "chrome_cookies",
+                        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("denied")))
+    write_cache()
+    routes = [
+        ("/v2/public/refresh/refreshAccessToken", FakeResponse(b"", [
+            "refreshToken=rotated-marker; Path=/; Max-Age=2592000",
+            "accessToken=access-marker; Path=/",
+            "accessXsrfToken=access-xsrf-marker; Path=/"])),
+        ("/studio-recordings", FakeResponse([])),
+    ]
+    calls = []
+    monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, routes))
+    restream.WebSession().recordings()
+    payload = json.loads(restream.SESSION_PATH.read_text())
+    assert payload["cookies"] == {"refreshToken": "rotated-marker",
+                                  "refreshXsrfToken": XRST}
+    assert "accessToken" not in payload["cookies"]
+    assert payload["expires_at"] > time.time() + 86400
+    assert oct(restream.SESSION_PATH.stat().st_mode & 0o777) == "0o600"
+
+
+def test_refresh_does_not_write_a_cache_that_was_never_imported(monkeypatch):
+    monkeypatch.setattr(restream, "chrome_cookies",
+                        lambda *args, **kwargs: {"refreshToken": "refresh-marker"})
+    routes = [("/v2/public/refresh/refreshAccessToken", FakeResponse(b"", [
+        "refreshToken=rotated-marker; Path=/", "accessToken=access-marker; Path=/"])),
+        ("/studio-recordings", FakeResponse([]))]
+    calls = []
+    monkeypatch.setattr(restream.urllib.request, "urlopen", dispatcher(calls, routes))
+    restream.WebSession().recordings()
+    assert not restream.SESSION_PATH.exists()
+
+
+def test_cache_command_imports_and_prints_no_values(monkeypatch, capsys):
+    expiry = time.time() + 86400
+    monkeypatch.setattr(restream, "chrome_web_session",
+                        lambda profile=None: ({"refreshToken": "refresh-marker",
+                                               "refreshXsrfToken": "xsrf-marker"}, expiry))
+    assert restream.main(["web-session-cache"]) == 0
+    out, err = capsys.readouterr()
+    assert "2 cookies (refreshToken, refreshXsrfToken)" in out
+    assert "saved to" in out and "mode 0600" in out
+    for marker in ("refresh-marker", "xsrf-marker"):
+        assert marker not in out + err
+    assert restream.cached_web_session()[0]["refreshToken"] == "refresh-marker"
+
+
+def test_cache_status_reports_without_reading_chrome(monkeypatch, capsys):
+    write_cache()
+    monkeypatch.setattr(restream, "chrome_cookies",
+                        lambda *args, **kwargs: pytest.fail("must not read Chrome"))
+    monkeypatch.setattr(restream, "chrome_safe_storage_password",
+                        lambda: pytest.fail("must not read the Keychain"))
+    assert restream.main(["web-session-cache", "--status"]) == 0
+    out = capsys.readouterr().out
+    assert "2 cookies (refreshToken, refreshXsrfToken)" in out
+    assert "refresh-marker" not in out
+
+
+def test_cache_status_explains_a_missing_cache(capsys):
+    assert restream.main(["web-session-cache", "--status"]) == 2
+    err = capsys.readouterr().err
+    assert "No Restream web session cache" in err
+    assert "web-session-cache" in err
+
+
+def test_chrome_web_session_keeps_the_earliest_expiry(tmp_path):
+    soon, later = time.time() + 3600, time.time() + 7200
+    make_store_with_expiry(tmp_path, [
+        (HOST, "refreshToken", cookie_blob("refresh-value"), chrome_time(later)),
+        (HOST, "refreshXsrfToken", cookie_blob(XRST), chrome_time(soon)),
+        (HOST, "otherCookie", cookie_blob("other"), chrome_time(soon)),
+    ])
+    cookies, expires_at = restream.chrome_web_session(profile=tmp_path)
+    assert set(cookies) == {"refreshToken", "refreshXsrfToken"}
+    assert expires_at == pytest.approx(soon, abs=2)

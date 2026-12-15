@@ -18,16 +18,21 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from . import settings
 
 TOKEN_PATH = settings.DATA_DIR / "restream_token.json"
+SESSION_PATH = settings.DATA_DIR / "restream_web_session.json"
+# The long-lived cookies a background run needs to refresh its own access token.
+WEB_SESSION_COOKIES = ("refreshToken", "refreshXsrfToken")
 API_ROOT = "https://api.restream.io"
 WEB_ROOT = "https://website-backend.restream.io"
 STUDIO_ROOT = "https://streaming-recordings.restream.io"
@@ -57,18 +62,23 @@ def request(url: str, *, token: str | None = None, data: bytes | None = None,
         raise RuntimeError("Restream request failed") from None
 
 
-def save_token(payload: dict) -> None:
-    TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".restream-token-", dir=TOKEN_PATH.parent)
+def _write_private_json(path: Path, payload: dict) -> None:
+    """Write a 0600 JSON file atomically, next to the files it belongs with."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w") as file:
             json.dump(payload, file, indent=2)
             file.write("\n")
-        os.replace(temp_name, TOKEN_PATH)
+        os.replace(temp_name, path)
     except BaseException:
         Path(temp_name).unlink(missing_ok=True)
         raise
+
+
+def save_token(payload: dict) -> None:
+    _write_private_json(TOKEN_PATH, payload)
 
 
 def refresh_access_token() -> str:
@@ -230,8 +240,15 @@ def decrypt_chrome_value(blob: bytes, host_key: str, password: str) -> str:
     return decrypted.decode("utf-8")
 
 
-def chrome_cookies(host_suffix: str = "restream.io", profile: Path | None = None) -> dict[str, str]:
-    """Read and decrypt Restream cookies from a throwaway copy of Chrome's cookie store."""
+def chrome_expiry(expires_utc: int | None) -> int | None:
+    """Chrome stores expiry as microseconds since 1601-01-01 UTC; 0 means a session cookie."""
+    if not expires_utc or expires_utc <= 0:
+        return None
+    return int(expires_utc / 1_000_000 - 11644473600)
+
+
+def _chrome_cookie_store(host_suffix: str, profile: Path | None) -> tuple[dict[str, str], dict[str, int]]:
+    """Decrypt the matching cookies from a throwaway copy of Chrome's cookie store."""
     directory = Path(profile) if profile else chrome_profile_dir()
     source = directory / "Cookies"
     message = (f"No Restream web session was found in Chrome (profile: {directory}). "
@@ -242,20 +259,29 @@ def chrome_cookies(host_suffix: str = "restream.io", profile: Path | None = None
     os.chmod(workspace, 0o700)
     copy = Path(workspace) / "Cookies"
     cookies: dict[str, str] = {}
+    expires: dict[str, int] = {}
     try:
         shutil.copyfile(source, copy)
         connection = sqlite3.connect("file:" + str(copy) + "?immutable=1", uri=True)
         try:
+            # Older stores and the test fixture have no expires_utc column.
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(cookies)")}
+            expiry = ", expires_utc" if "expires_utc" in columns else ""
             rows = connection.execute(
-                "SELECT host_key, name, encrypted_value FROM cookies WHERE host_key LIKE ?",
+                "SELECT host_key, name, encrypted_value" + expiry + " FROM cookies WHERE host_key LIKE ?",
                 (f"%{host_suffix}",))
             password = None
-            for host_key, name, encrypted in rows:
+            for row in rows:
+                host_key, name, encrypted = row[:3]
                 try:
                     password = password or chrome_safe_storage_password()
                     cookies[name] = decrypt_chrome_value(encrypted, host_key, password)
                 except (ValueError, UnicodeDecodeError):
                     continue
+                if len(row) > 3:
+                    moment = chrome_expiry(row[3])
+                    if moment:
+                        expires[name] = moment
         finally:
             connection.close()
     except sqlite3.Error:
@@ -264,11 +290,105 @@ def chrome_cookies(host_suffix: str = "restream.io", profile: Path | None = None
         shutil.rmtree(workspace, ignore_errors=True)
     if "refreshToken" not in cookies:
         raise RuntimeError(message)
+    return cookies, expires
+
+
+def chrome_cookies(host_suffix: str = "restream.io", profile: Path | None = None) -> dict[str, str]:
+    """Read and decrypt Restream cookies from a throwaway copy of Chrome's cookie store."""
+    cookies, _ = _chrome_cookie_store(host_suffix, profile)
     return cookies
 
 
+def chrome_web_session(profile: Path | None = None) -> tuple[dict[str, str], int | None]:
+    """The long-lived Restream session cookies from Chrome, with their earliest expiry."""
+    cookies, expires = _chrome_cookie_store("restream.io", profile)
+    session = {name: cookies[name] for name in WEB_SESSION_COOKIES if name in cookies}
+    if "refreshToken" not in session:
+        raise RuntimeError("No Restream web session was found in Chrome.")
+    known = [expires[name] for name in session if expires.get(name)]
+    return session, (min(known) if known else None)
+
+
+def _session_label() -> str:
+    try:
+        return str(SESSION_PATH.relative_to(settings.ROOT))
+    except ValueError:
+        return str(SESSION_PATH)
+
+
+def format_expiry(expires_at: float | None) -> str:
+    if not expires_at:
+        return "unknown"
+    return (datetime.datetime.fromtimestamp(expires_at, datetime.timezone.utc)
+            .strftime("%Y-%m-%d %H:%M UTC"))
+
+
+def cache_hint() -> str:
+    return f"`{sys.executable} -m vodchapters.restream web-session-cache`"
+
+
+def save_web_session(cookies: dict[str, str], expires_at: float | None) -> None:
+    """Cache only the long-lived session cookies, never access tokens, in a 0600 file."""
+    payload = {
+        "cookies": {name: cookies[name] for name in WEB_SESSION_COOKIES if cookies.get(name)},
+        "expires_at": expires_at,
+        "imported_at": int(time.time()),
+    }
+    _write_private_json(SESSION_PATH, payload)
+
+
+def cached_web_session() -> tuple[dict[str, str], float | None]:
+    """Load the cache written by `web-session-cache`; every failure is one actionable line."""
+    label = _session_label()
+    cookies: dict[str, str] = {}
+    expires_at = None
+    try:
+        payload = json.loads(SESSION_PATH.read_text())
+        raw = payload.get("cookies") or {}
+        cookies = {name: value for name, value in raw.items()
+                   if name in WEB_SESSION_COOKIES and isinstance(value, str) and value}
+        expires_at = payload.get("expires_at")
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not cookies.get("refreshToken"):
+        raise RuntimeError(
+            f"No Restream web session cache is available at {label}. The Keychain is not "
+            "readable from a background session, so import the Chrome login once from a GUI "
+            f"terminal (Terminal.app or Herdr): {cache_hint()}, then rerun.")
+    if isinstance(expires_at, (int, float)) and expires_at < time.time():
+        raise RuntimeError(
+            f"The Restream web session cache at {label} expired on {format_expiry(expires_at)}. "
+            "Sign in at restream.io in Chrome, then run "
+            f"{cache_hint()} from a GUI terminal (Terminal.app or Herdr), and rerun.")
+    if not isinstance(expires_at, (int, float)):
+        expires_at = None
+    return cookies, expires_at
+
+
+def describe_web_session(cookies: dict[str, str], expires_at: float | None) -> str:
+    """Names, count and expiry only; cookie values never reach the caller."""
+    names = [name for name in WEB_SESSION_COOKIES if cookies.get(name)]
+    return (f"Restream web session: {len(names)} cookies ({', '.join(names)}); "
+            f"refresh token expires {format_expiry(expires_at)}")
+
+
+def cookie_expiry(attributes: list[str]) -> float | None:
+    """Read a Set-Cookie Max-Age or Expires attribute as a unix timestamp."""
+    for attribute in attributes:
+        name, _, value = attribute.partition("=")
+        name, value = name.strip().lower(), value.strip()
+        try:
+            if name == "max-age":
+                return time.time() + int(value)
+            if name == "expires":
+                return parsedate_to_datetime(value).timestamp()
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 class WebSession:
-    """Restream website session backed by the Chrome login, kept in memory only."""
+    """Restream website session backed by the Chrome login or its cron-safe cache."""
 
     WEB = WEB_ROOT
     SR = STUDIO_ROOT
@@ -277,12 +397,21 @@ class WebSession:
         # Chrome, the Keychain and the network are only touched on first use, so a --plan
         # run or a plain construction stays offline.
         self._cookies = None if cookies is None else dict(cookies)
+        self._source = "given" if cookies is not None else None
+        self._cache_expiry = None
         self._access_refresh_attempted = False
 
     @property
     def cookies(self) -> dict[str, str]:
         if self._cookies is None:
-            self._cookies = chrome_cookies()
+            try:
+                self._cookies = chrome_cookies()
+                self._source = "chrome"
+            except RuntimeError:
+                # A background session cannot read the login Keychain (rc 36); the cache
+                # written once from a GUI terminal carries the same long-lived cookies.
+                self._cookies, self._cache_expiry = cached_web_session()
+                self._source = "cache"
         return self._cookies
 
     def _headers(self) -> dict[str, str]:
@@ -307,10 +436,23 @@ class WebSession:
 
     def refresh(self) -> None:
         _, headers = self._get(f"{self.WEB}/v2/public/refresh/refreshAccessToken")
+        rotated = False
         for line in headers.get_all("Set-Cookie") or []:
-            name, _, value = line.split(";", 1)[0].partition("=")
-            if name.strip() in {"accessToken", "accessXsrfToken"} and value.strip():
-                self.cookies[name.strip()] = value.strip()
+            parts = line.split(";")
+            name, _, value = parts[0].partition("=")
+            name, value = name.strip(), value.strip()
+            if not value:
+                continue
+            if name in {"accessToken", "accessXsrfToken"}:
+                self.cookies[name] = value
+            elif name in WEB_SESSION_COOKIES:
+                rotated = rotated or self.cookies.get(name) != value
+                self.cookies[name] = value
+                if name == "refreshToken":
+                    self._cache_expiry = cookie_expiry(parts[1:]) or self._cache_expiry
+        if rotated and (self._source == "cache" or SESSION_PATH.exists()):
+            # The refresh token rotates; a stale cache would strand the next cron run.
+            save_web_session(self.cookies, self._cache_expiry)
 
     def _ensure_access(self) -> None:
         if self.cookies.get("accessToken"):
@@ -431,6 +573,23 @@ def read_command(args) -> int:
     return 0
 
 
+def web_session_command(args) -> int:
+    """Import the long-lived Restream cookies from Chrome, or report the cache's state."""
+    try:
+        if args.status:
+            cookies, expires_at = cached_web_session()
+            print(f"{describe_web_session(cookies, expires_at)}; cache: {_session_label()}")
+            return 0
+        cookies, expires_at = chrome_web_session(args.profile)
+        save_web_session(cookies, expires_at)
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    print(f"{describe_web_session(cookies, expires_at)}; "
+          f"saved to {_session_label()} (mode 0600)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--authorize", action="store_true")
@@ -444,6 +603,12 @@ def main(argv: list[str] | None = None) -> int:
         output.add_argument("--json", dest="text", action="store_false", help="Emit JSON (default)")
         output.add_argument("--text", action="store_true", help="Print a readable table")
         command.set_defaults(text=False)
+    session = commands.add_parser(
+        "web-session-cache",
+        help="Import the Chrome Restream session into a private cache for background runs")
+    session.add_argument("--profile", type=Path, help="Chrome profile directory")
+    session.add_argument("--status", action="store_true",
+                         help="Show the cache without reading Chrome or the Keychain")
     acquire = commands.add_parser("acquire", help="Verify or restore event recordings and cameras")
     acquire.add_argument("--dest", type=Path, help="Archive directory")
     acquire.add_argument("--event-id", required=True)
@@ -460,6 +625,8 @@ def main(argv: list[str] | None = None) -> int:
         return check_transcripts()
     if args.command == "events" and args.limit < 1:
         events.error("--limit must be positive")
+    if args.command == "web-session-cache":
+        return web_session_command(args)
     if args.command in ("events", "recordings"):
         return read_command(args)
 
