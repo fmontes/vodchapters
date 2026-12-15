@@ -143,7 +143,17 @@ def download(url, path: Path, audio=False, expected=None, expected_size=None) ->
             or (expected is not None and expected != sha) or sha != file_digest(part).hexdigest()):
         sys.exit(f"Incomplete download or SHA-256 mismatch for {path.name}")
     info = dict(bytes=total, sha256=sha, probe=probe(part, audio))
-    os.link(part, path)
+    try:
+        os.link(part, path)
+    except OSError as exc:
+        message = (f"Refusing to overwrite existing master {path.name}"
+                   if isinstance(exc, FileExistsError) else f"Cannot link downloaded master {path.name}")
+        for temporary in (part, state):
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                message += f". Cannot remove {temporary.name}"
+        sys.exit(message)
     part.unlink()
     state.unlink()
     return info

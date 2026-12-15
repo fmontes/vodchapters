@@ -242,6 +242,22 @@ def test_no_commit_on_mismatch(partial, monkeypatch, kwargs):
     assert exc.value.code and not path.exists() and part.exists() and state.exists()
 
 
+def test_download_preserves_existing_master(tmp_path, monkeypatch):
+    path = tmp_path / "video" / "episode.mp4"
+    path.parent.mkdir()
+    path.write_bytes(b"original")
+    monkeypatch.setattr(urllib.request, "urlopen", Mock(return_value=response(b"replacement")))
+    monkeypatch.setattr(archive, "probe", Mock(return_value={"duration": 1}))
+
+    with pytest.raises(SystemExit) as exc:
+        archive.download(URL, path)
+
+    assert str(exc.value) == "Refusing to overwrite existing master episode.mp4"
+    assert path.read_bytes() == b"original"
+    assert not (path.parent / "episode.mp4.part").exists()
+    assert not (path.parent / "episode.mp4.part.json").exists()
+
+
 def test_refuse_non_https(tmp_path):
     with pytest.raises(SystemExit, match="non-HTTPS"):
         archive.download("http://example.invalid", tmp_path / "test.mkv")
