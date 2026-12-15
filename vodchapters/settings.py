@@ -28,7 +28,7 @@ def env_path(name: str, default: Path) -> Path:
 # How to invoke this tool again, valid from any directory; used in hints to the caller.
 COMMAND = shlex.join([sys.executable, "-m", "vodchapters"])
 DATA_DIR = env_path("CHAPTERS_DATA_DIR", ROOT / "data")
-TRANSCRIPTS_DIR = DATA_DIR / "transcripts"
+TRANSCRIPTS_DIR = env_path("VODCHAPTERS_TRANSCRIPTS", Path("~/Developer/business/ocorres/clips/transcripts"))
 RESTREAM_TRANSCRIPTS_DIR = TRANSCRIPTS_DIR / "restream"
 CHAPTERS_DIR = DATA_DIR / "chapters"
 TEMP_DIR = DATA_DIR / "tmp"

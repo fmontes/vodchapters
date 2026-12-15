@@ -18,10 +18,9 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from .settings import DATA_DIR, ROOT
+from . import settings
 
-TOKEN_PATH = DATA_DIR / "restream_token.json"
-TRANSCRIPT_DIR = DATA_DIR / "transcripts" / "restream"
+TOKEN_PATH = settings.DATA_DIR / "restream_token.json"
 API_ROOT = "https://api.restream.io"
 
 
@@ -164,7 +163,7 @@ def authorize() -> None:
     if "code" not in result:
         raise RuntimeError("Restream authorization callback was rejected")
     exchange_authorization_code(result["code"])
-    print(f"Authorization: OK; token saved securely at {TOKEN_PATH.relative_to(ROOT)}")
+    print(f"Authorization: OK; token saved securely at {TOKEN_PATH.relative_to(settings.ROOT)}")
 
 
 def api_json(path: str, token: str) -> dict:
@@ -184,11 +183,11 @@ def check_transcripts() -> int:
             if transcription.get("status") != "Completed" or not transcription.get("downloadUrl"):
                 continue
             content = request(transcription["downloadUrl"])
-            TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
-            output = TRANSCRIPT_DIR / f"{event_id}-{transcription['id']}.txt"
+            output = settings.RESTREAM_TRANSCRIPTS_DIR / f"{event_id}-{transcription['id']}.txt"
+            output.parent.mkdir(parents=True, exist_ok=True)
             output.write_bytes(content)
             print(f"Transcript: OK; event={event_id}; title={event.get('title', '')!r}")
-            print(f"Saved: {output.relative_to(ROOT)} ({len(content)} bytes)")
+            print(f"Saved: {output} ({len(content)} bytes)")
             return 0
 
     print("No completed transcript was available among the latest finished events.")

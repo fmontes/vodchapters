@@ -213,12 +213,12 @@ To keep your own version out of git, copy it to a file ending in `.local.md`, wh
 
 ## Where things are kept
 
-The chapters pipeline saves its state in one folder, `data/` by default and ignored by git. Set `CHAPTERS_DATA_DIR` to put it elsewhere. Copying that folder is how your videos' state moves to another machine. The Restream recording archive has its own destination.
+Transcripts live in the shared podcast data root at `~/Developer/business/ocorres/clips/transcripts`. Set `VODCHAPTERS_TRANSCRIPTS` to use another directory. The chapters, temporary files, state database, and Restream login live in the project's git-ignored `data/` folder by default. Set `CHAPTERS_DATA_DIR` to move those files elsewhere. The Restream recording archive has its own destination.
 
 | Path | Contents |
 | --- | --- |
-| `transcripts/VIDEO_ID.json` | The transcript as segments with start and end in seconds. |
-| `transcripts/restream/` | Restream's original transcript files. |
+| `~/Developer/business/ocorres/clips/transcripts/VIDEO_ID.json` | The transcript as segments with start and end in seconds. |
+| `~/Developer/business/ocorres/clips/transcripts/restream/` | Restream's original transcript files. |
 | `chapters/VIDEO_ID.json` | The chapters, plus `shift_seconds`, the offset `shift` has applied to them. |
 | `state.sqlite3` | One row per video: `pending`, `completed`, `failed` or `blocked`, the stage it reached, and the error. |
 | `restream_token.json` | The Restream login. |

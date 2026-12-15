@@ -342,3 +342,19 @@ def test_oauth_and_transcript_modes(monkeypatch):
     monkeypatch.setattr(restream, "refresh_access_token", lambda: "test")
     monkeypatch.setattr(restream, "api_json", lambda *args: {"items": []})
     assert restream.main([]) == 2
+
+
+def test_completed_transcript_is_saved_to_configured_directory(tmp_path, monkeypatch, capsys):
+    transcript_dir = tmp_path / "transcripts" / "restream"
+    monkeypatch.setattr(restream.settings, "RESTREAM_TRANSCRIPTS_DIR", transcript_dir)
+    monkeypatch.setattr(restream, "refresh_access_token", lambda: "test")
+    monkeypatch.setattr(restream, "api_json", Mock(side_effect=[
+        {"items": [{"id": "event", "status": "finished"}]},
+        {"transcriptions": [{"id": "transcript", "status": "Completed", "downloadUrl": URL}]},
+    ]))
+    monkeypatch.setattr(restream, "request", Mock(return_value=b"Transcript"))
+
+    assert restream.main([]) == 0
+    output = transcript_dir / "event-transcript.txt"
+    assert output.read_bytes() == b"Transcript"
+    assert f"Saved: {output}" in capsys.readouterr().out
