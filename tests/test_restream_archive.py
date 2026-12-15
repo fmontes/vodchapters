@@ -82,9 +82,8 @@ def media(monkeypatch):
 @pytest.fixture
 def camera_source():
     source = Mock()
-    source.recordings.return_value = [
-        dict(suid="studio-id", title="Una charla... técnica", timestamp=43, expiresAt=120),
-    ]
+    source.recordings.return_value = [dict(
+        user_id=3885719, event_id=EVENT, suid="studio-id", timestamp=43, expires_at=120)]
     source.metadata.return_value = {
         "clients": [
             {
@@ -252,7 +251,8 @@ def test_fresh_event_is_resolved_before_the_camera_source(media, camera_source, 
 
     def recordings():
         calls.append("recordings")
-        return [dict(suid="studio-id", title=target["title"], timestamp=43, expiresAt=120)]
+        return [dict(user_id=3885719, event_id=EVENT, suid="studio-id",
+                     timestamp=43, expires_at=120)]
 
     monkeypatch.setattr(archive, "recording_api", recording_api)
     monkeypatch.setattr(camera_source, "recordings", recordings)

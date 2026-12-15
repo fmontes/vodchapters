@@ -465,7 +465,7 @@ def acquire(args, *, camera_source=None) -> int:
                                               target["title"],
                                               target.get("startedAt", target.get("started_at")))
             suid = split_recording.get("suid")
-            camera_expires = split_recording.get("expiresAt")
+            camera_expires = split_recording.get("expiresAt", split_recording.get("expires_at"))
             if not isinstance(suid, str) or not suid or camera_expires is None:
                 sys.exit("Unexpected Restream split camera recording metadata.")
             remote_tracks = camera_metadata(camera_request(camera_source.metadata, suid))
