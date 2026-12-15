@@ -8,9 +8,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -22,6 +27,13 @@ from . import settings
 
 TOKEN_PATH = settings.DATA_DIR / "restream_token.json"
 API_ROOT = "https://api.restream.io"
+WEB_ROOT = "https://website-backend.restream.io"
+STUDIO_ROOT = "https://streaming-recordings.restream.io"
+CHROME_SAFE_STORAGE = ["security", "find-generic-password", "-w",
+                       "-s", "Chrome Safe Storage", "-a", "Chrome"]
+CHROME_USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                     "AppleWebKit/537.36 (KHTML, like Gecko) "
+                     "Chrome/131.0.0.0 Safari/537.36")
 
 
 def request(url: str, *, token: str | None = None, data: bytes | None = None,
@@ -170,6 +182,147 @@ def api_json(path: str, token: str) -> dict:
     return json.loads(request(f"{API_ROOT}{path}", token=token))
 
 
+def chrome_profile_dir() -> Path:
+    return Path(os.environ.get("VODCHAPTERS_CHROME_PROFILE") or
+                Path.home() / "Library" / "Application Support" / "Google" / "Chrome" / "Default")
+
+
+def chrome_safe_storage_password() -> str:
+    """Read Chrome's cookie key from the login Keychain. The value is never logged."""
+    try:
+        result = subprocess.run(CHROME_SAFE_STORAGE, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        result = None
+    if result is None or result.returncode != 0 or not result.stdout.strip():
+        raise RuntimeError(
+            "Could not read the Chrome Safe Storage key from the macOS Keychain. "
+            "Approve the Keychain prompt, or run "
+            '`security find-generic-password -w -s "Chrome Safe Storage" -a Chrome` once, '
+            "then rerun acquire.")
+    return result.stdout.strip()
+
+
+def decrypt_chrome_value(blob: bytes, host_key: str, password: str) -> str:
+    """Decrypt a v10/v11 Chrome cookie. The derived key stays in this process."""
+    if blob[:3] not in (b"v10", b"v11"):
+        raise ValueError("Unsupported Chrome cookie encryption version")
+    key = hashlib.pbkdf2_hmac("sha1", password.encode(), b"saltysalt", 1003, 16)
+    iv = b" " * 16
+    # The key is a session secret: it goes to openssl through argv, as the proven probe
+    # does, and neither the argv nor the process output is ever printed.
+    try:
+        result = subprocess.run(
+            ["openssl", "enc", "-aes-128-cbc", "-d", "-K", key.hex(), "-iv", iv.hex()],
+            input=blob[3:], capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError("Could not decrypt the Chrome cookie") from None
+    if result.returncode != 0 or not result.stdout:
+        raise RuntimeError("Could not decrypt the Chrome cookie")
+    decrypted = result.stdout
+    pad = decrypted[-1]
+    if 1 <= pad <= 16 and decrypted[-pad:] == bytes([pad]) * pad:
+        decrypted = decrypted[:-pad]
+    prefix = hashlib.sha256(host_key.encode()).digest()
+    if decrypted.startswith(prefix):
+        decrypted = decrypted[32:]
+    return decrypted.decode("utf-8")
+
+
+def chrome_cookies(host_suffix: str = "restream.io", profile: Path | None = None) -> dict[str, str]:
+    """Read and decrypt Restream cookies from a throwaway copy of Chrome's cookie store."""
+    directory = Path(profile) if profile else chrome_profile_dir()
+    source = directory / "Cookies"
+    message = (f"No Restream web session was found in Chrome (profile: {directory}). "
+               "Sign in once at https://restream.io in Chrome, then rerun acquire.")
+    if not source.is_file():
+        raise RuntimeError(message)
+    workspace = tempfile.mkdtemp()
+    os.chmod(workspace, 0o700)
+    copy = Path(workspace) / "Cookies"
+    cookies: dict[str, str] = {}
+    try:
+        shutil.copyfile(source, copy)
+        connection = sqlite3.connect("file:" + str(copy) + "?immutable=1", uri=True)
+        try:
+            rows = connection.execute(
+                "SELECT host_key, name, encrypted_value FROM cookies WHERE host_key LIKE ?",
+                (f"%{host_suffix}",))
+            password = None
+            for host_key, name, encrypted in rows:
+                try:
+                    password = password or chrome_safe_storage_password()
+                    cookies[name] = decrypt_chrome_value(encrypted, host_key, password)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        raise RuntimeError(message) from None
+    finally:
+        shutil.rmtree(workspace, ignore_errors=True)
+    if "refreshToken" not in cookies:
+        raise RuntimeError(message)
+    return cookies
+
+
+class WebSession:
+    """Restream website session backed by the Chrome login, kept in memory only."""
+
+    WEB = WEB_ROOT
+    SR = STUDIO_ROOT
+
+    def __init__(self, cookies: dict[str, str] | None = None):
+        self.cookies = dict(cookies) if cookies else chrome_cookies()
+
+    def _headers(self) -> dict[str, str]:
+        headers = {
+            "Cookie": "; ".join(f"{name}={value}" for name, value in self.cookies.items()),
+            "User-Agent": CHROME_USER_AGENT,
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://app.restream.io",
+            "Referer": "https://app.restream.io/video-storage/recordings",
+        }
+        if self.cookies.get("refreshXsrfToken"):
+            # The website sends these raw; percent-encoding them breaks the request.
+            headers["x-xsrf-rtoken"] = self.cookies["refreshXsrfToken"]
+        if self.cookies.get("accessXsrfToken"):
+            headers["x-axsrf-token"] = self.cookies["accessXsrfToken"]
+        return headers
+
+    def _get(self, url: str):
+        request_ = urllib.request.Request(url, headers=self._headers())
+        with urllib.request.urlopen(request_, timeout=30) as response:
+            return response.read(), response.headers
+
+    def refresh(self) -> None:
+        _, headers = self._get(f"{self.WEB}/v2/public/refresh/refreshAccessToken")
+        for line in headers.get_all("Set-Cookie") or []:
+            name, _, value = line.split(";", 1)[0].partition("=")
+            if name.strip() in {"accessToken", "accessXsrfToken"} and value.strip():
+                self.cookies[name.strip()] = value.strip()
+
+    def token(self) -> str:
+        if not self.cookies.get("accessToken"):
+            self.refresh()
+        body, _ = self._get(f"{self.WEB}/v2/api/recordings/token")
+        return json.loads(body)["token"]
+
+    def recordings(self) -> list:
+        body, _ = self._get(f"{self.SR}/studio-recordings")
+        payload = json.loads(body)
+        return payload if isinstance(payload, list) else payload.get("recordings", [])
+
+    def metadata(self, suid: str) -> dict:
+        body, _ = self._get(f"{self.SR}/studio-recordings/{urllib.parse.quote(suid, safe='')}/metadata")
+        return json.loads(body)
+
+    def download_url(self, suid: str, file_name: str) -> str:
+        token = self.token()
+        return (f"{self.SR}/download/studio-recordings/"
+                f"{urllib.parse.quote(suid, safe='')}/{urllib.parse.quote(file_name, safe='')}.mkv"
+                f"?token={urllib.parse.quote(token, safe='')}")
+
+
 def check_transcripts() -> int:
     token = refresh_access_token()
     history = api_json("/v2/user/events/history?page=1&limit=25", token)
@@ -214,7 +367,13 @@ def main(argv: list[str] | None = None) -> int:
         return check_transcripts()
 
     from . import restream_archive
-    return restream_archive.acquire(args)
+    if args.plan:
+        return restream_archive.acquire(args)
+    try:
+        camera_source = WebSession()
+    except RuntimeError as error:
+        sys.exit(str(error))
+    return restream_archive.acquire(args, camera_source=camera_source)
 
 
 if __name__ == "__main__":

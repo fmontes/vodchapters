@@ -95,13 +95,19 @@ Run the Restream module on its own to check OAuth refresh and fetch an available
 
 `--plan` works offline and leaves the archive untouched. It lists recordings to verify or download and cameras to verify or import. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
 
-1. Open **Restream Storage → Recordings → Download → Split video tracks**.
-2. Save every Camera MKV as `restream-split/<slug>--<participant>--camera.mkv` under the archive directory. Use the same event slug as `acquire` and kebab-case participant names such as `anibal-rojas`.
-3. Rerun `acquire` with the same event arguments and without `--plan`. It imports the local files into `masters.json` and verifies their byte counts and SHA-256 checksums. A second run verifies the same files without changing the archive.
+Omit `--plan` and `acquire` also downloads each participant's isolated camera from Restream. The event recordings use the configured OAuth grant; the split cameras use the Restream session in your Chrome profile.
 
-`acquire` uses the configured Restream OAuth grant for the event recordings and imports split cameras from disk. It runs without opening a browser or reading a Chrome profile or Keychain item.
+**Split cameras from the Chrome session.** No browser is launched. `acquire` copies Chrome's cookie store — `~/Library/Application Support/Google/Chrome/Default`, or `VODCHAPTERS_CHROME_PROFILE` if set — reads only the `restream.io` rows from that throwaway copy, decrypts them in memory with the system `openssl` tool and a key it reads from the login Keychain, and keeps cookies and access tokens on the running process. Nothing but the archive is written to disk. Chrome's own cookie file is never modified.
 
-Python callers can pass an authorized `camera_source` to `restream_archive.acquire()`. The source supplies `recordings()`, `metadata(suid)`, and `download_url(suid, file_name)`. The archive prefers existing local cameras and checks downloaded tracks against the source's file size. Download URLs are used in memory.
+macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain. Allow it once per run, or choose **Always Allow** so later runs are silent. If you deny the prompt, `acquire` stops with a line asking you to approve it, or to run `security find-generic-password -w -s "Chrome Safe Storage" -a Chrome` once yourself; rerun afterwards.
+
+If the session has expired, `acquire` stops with `Restream camera source authorization expired. Renew access and rerun acquire.` Sign in once at <https://restream.io> in Chrome, then rerun. When Chrome holds no Restream session at all, the message names the profile it looked at and asks you to sign in once at <https://restream.io> in Chrome.
+
+Cookie values, the Keychain password, access tokens and signed download URLs are never printed, logged or persisted; download URLs live in memory for the transfer only.
+
+Manual downloads still work and still win for their participant: open **Restream Storage → Recordings → Download → Split video tracks**, save that Camera MKV as `restream-split/<slug>--<participant>--camera.mkv` under the archive directory — the same event slug as `acquire`, with kebab-case participant names such as `anibal-rojas` — and rerun `acquire` with the same event arguments. It imports the local file for that participant, verifies its byte count and SHA-256, and downloads the remaining cameras from the Chrome session. A second run verifies the same files without changing the archive.
+
+Python callers can pass their own `camera_source` to `restream_archive.acquire()`; the source supplies `recordings()`, `metadata(suid)`, and `download_url(suid, file_name)`. `vodchapters.restream.WebSession` is the Chrome-backed one. The archive prefers existing local cameras and checks downloaded tracks against the source's file size.
 
 `acquire` accepts `--dest DIR`. The default is `VODCHAPTERS_RESTREAM_DEST` if set, otherwise `~/Developer/business/ocorres/clips/masters`. Keep this directory private and outside version control. The archive requires a system with `flock`, hard links and `ffprobe`.
 

@@ -30,6 +30,11 @@ def offline(tmp_path, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", forbidden)
     monkeypatch.setattr(restream, "refresh_access_token", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
+    # main() builds WebSession from Chrome for a real run; this suite must never read
+    # Chrome, the Keychain or the network, so those runs behave as a manual import.
+    monkeypatch.setattr(restream, "WebSession", lambda *args, **kwargs: None)
+    monkeypatch.setattr(restream, "chrome_cookies", forbidden)
+    monkeypatch.setattr(restream, "chrome_safe_storage_password", forbidden)
 
 
 def response(body, status=200, **headers):
