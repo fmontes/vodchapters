@@ -162,8 +162,10 @@ def test_match_recording_rejects_missing_or_ambiguous_recordings(recordings, cou
 
 def test_camera_metadata_uses_webcams_and_client_names(camera_source):
     assert archive.camera_metadata(camera_source.metadata.return_value) == {
-        "angela-ocando": dict(participant="Angela Ocando", file_name="angela", file_size=5, kind="video"),
-        "anibal-rojas": dict(participant="Aníbal Rojas", file_name="anibal", file_size=5, kind="video"),
+        "angela-ocando": dict(participant="Angela Ocando", display_name="Angela Ocando",
+                              slug="angela-ocando", file_name="angela", file_size=5, kind="video"),
+        "anibal-rojas": dict(participant="Aníbal Rojas", display_name="Aníbal Rojas",
+                             slug="anibal-rojas", file_name="anibal", file_size=5, kind="video"),
     }
 
 
@@ -181,8 +183,22 @@ def test_camera_metadata_strips_handle_suffix(client_name, key, participant):
         ])],
     }]}
     assert archive.camera_metadata(metadata) == {
-        key: dict(participant=participant, file_name="camera.mkv", file_size=5, kind="video"),
+        key: dict(participant=participant, display_name=participant, slug=key,
+                  file_name="camera.mkv", file_size=5, kind="video"),
     }
+
+
+def test_index_entries_prefers_camera_slug_and_supports_legacy_participant():
+    current = dict(participant="Ángela Ocando", slug="angela-camera", sha256="camera-one")
+    legacy = dict(participant="Aníbal Rojas - @anibal", sha256="camera-two")
+    _, cameras = archive.index_entries([dict(role="audio", split_camera_tracks=[current, legacy])])
+    assert cameras == {"angela-camera": current, "anibal-rojas": legacy}
+
+
+def test_index_entries_falls_back_to_participant_when_camera_slug_is_none():
+    camera = dict(participant="Aníbal Rojas", slug=None, sha256="camera")
+    _, cameras = archive.index_entries([dict(role="audio", split_camera_tracks=[camera])])
+    assert cameras == {"anibal-rojas": camera}
 
 
 def test_camera_metadata_rejects_ambiguous_video_consumers():
@@ -222,8 +238,11 @@ def test_acquire_cameras_from_supplied_source(media, camera_source, tmp_path, mo
     for entry in entries:
         imported, restored = entry["split_camera_tracks"]
         assert imported["file"] == str(local)
+        assert imported["display_name"] == "Angela Ocando"
+        assert imported["slug"] == "angela-ocando"
         assert restored == dict(
-            participant="Aníbal Rojas", file=str(downloaded), bytes=5,
+            participant="Aníbal Rojas", display_name="Aníbal Rojas", slug="anibal-rojas",
+            file=str(downloaded), bytes=5,
             sha256=hashlib.sha256(b"media").hexdigest(), probe={"duration": 60},
             expires_at=120, expires_source="event recording", file_name="anibal", kind="video",
         )
@@ -479,6 +498,10 @@ def test_import_local_camera_without_subprocess(tmp_path, media, monkeypatch, ca
     assert restream.main(command + ["--plan"]) == 0
     assert f"Would import {path.name}" in capsys.readouterr().out
     assert restream.main(command) == 0
+    for entry in archive.load_manifest(tmp_path / "masters.json")["masters"]:
+        camera, = entry["split_camera_tracks"]
+        assert camera["participant"] == camera["slug"] == "guest"
+        assert camera["display_name"] is None
     monkeypatch.setattr(archive, "recording_api", forbidden)
     monkeypatch.setattr(archive, "probe", forbidden)
     assert restream.main(command) == 0
@@ -548,15 +571,21 @@ def test_restore_camera_from_local_file_with_legacy_manifest_path(tmp_path, medi
     manifest = tmp_path / "masters.json"
     data = archive.load_manifest(manifest)
     for entry in data["masters"]:
-        entry["split_camera_tracks"][0]["path"] = str(tmp_path / "old-camera.mkv")
+        first, second = entry["split_camera_tracks"]
+        first.update(path=str(tmp_path / "old-camera.mkv"), display_name="Ángela Ocando")
+        second.pop("slug")
+        second.pop("display_name")
     archive.save(manifest, data)
     monkeypatch.setattr(archive, "recording_api", forbidden)
 
     assert restream.main(COMMAND) == 0
 
     for entry in archive.load_manifest(manifest)["masters"]:
-        camera = entry["split_camera_tracks"][0]
-        assert archive.local_path(tmp_path, camera) == cameras[0]
+        first, second = entry["split_camera_tracks"]
+        assert archive.local_path(tmp_path, first) == cameras[0]
+        assert first["display_name"] == "Ángela Ocando"
+        assert second["slug"] == "anibal-rojas"
+        assert second["display_name"] is None
 
 
 @pytest.fixture

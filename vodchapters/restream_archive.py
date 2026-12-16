@@ -225,7 +225,7 @@ def index_entries(entries):
         # The same camera list is repeated on each recording.
         seen = set()
         for cam in entry.get("split_camera_tracks", []):
-            key = slugify(participant_name(cam["participant"]))
+            key = cam.get("slug") or slugify(participant_name(cam.get("participant", "")))
             if not key or key in seen:
                 sys.exit("Duplicate or empty camera participant in masters.json")
             seen.add(key)
@@ -306,8 +306,8 @@ def camera_metadata(metadata: dict) -> dict:
                 if (not key or key in tracks or not isinstance(file_name, str) or not file_name
                         or type(file_size) is not int or file_size <= 0):
                     sys.exit("Unexpected or duplicate Restream split camera metadata.")
-                tracks[key] = dict(participant=participant, file_name=file_name,
-                                   file_size=file_size, kind=consumer["kind"])
+                tracks[key] = dict(participant=participant, display_name=participant, slug=key,
+                                   file_name=file_name, file_size=file_size, kind=consumer["kind"])
     except (AttributeError, KeyError, TypeError):
         sys.exit("Unexpected Restream split camera metadata.")
     return tracks
@@ -424,7 +424,9 @@ def restore_cameras(dest, slug, inventory, expected, cameras, known, paths, expi
         if key in paths and not archived(dest, camera):
             manual(slug, directory)
         known[key] = camera
-    return [known[key] for key in sorted(known)]
+    return [dict(known[key], slug=key,
+                 display_name=listed_tracks.get(key, known[key]).get("display_name") or None)
+            for key in sorted(known)]
 
 
 def acquire(args, *, camera_source=None) -> int:
