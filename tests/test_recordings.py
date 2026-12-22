@@ -24,7 +24,7 @@ def event_item(event_id=EVENT, title="Agentes de IA en vivo", started=1794873621
     return {"id": event_id, "title": title, "status": "finished", "startedAt": started}
 
 
-def wire(monkeypatch, *, items=None, audio=None, expires="2026-12-02T00:00:22.000Z"):
+def wire(monkeypatch, *, items=None, audio=None, expires="2099-12-02T00:00:22.000Z"):
     calls = []
 
     def get_json(path, token):
@@ -74,7 +74,7 @@ def test_acquire_uses_the_three_documented_api_calls(monkeypatch, tmp_path):
     assert saved.parent == tmp_path and saved.name == f"1794873621-{FILE_NAME}"
     assert saved.read_bytes() == BODY
     assert entry["bytes"] == len(BODY) and entry["sha256"] == hashlib.sha256(BODY).hexdigest()
-    assert entry["expires_at"] == "2026-12-02T00:00:22.000Z"
+    assert entry["expires_at"] == "2099-12-02T00:00:22.000Z"
     assert entry["title"] == "Agentes de IA en vivo"
 
 

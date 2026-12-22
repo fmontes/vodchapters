@@ -1,15 +1,14 @@
-"""Chapter rules: validating, generating with Claude, shifting, and formatting for a description."""
+"""Chapter generation, validation, shifting, and formatting for a description."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import settings
+from . import backends, settings
 from .settings import CHAPTER_HEADING, MIN_CHAPTER_SECONDS, Video
 from .transcripts import transcript_duration
 
@@ -38,41 +37,31 @@ def validate_chapters(chapters: Any, duration: float) -> list[dict[str, Any]]:
 
 
 def generate_chapters(video: Video, transcript_path: Path, output_path: Path) -> list[dict[str, Any]]:
+    order = backends.backend_order()
+    timeout = int(os.environ.get("CHAPTER_TIMEOUT_SECONDS", "900"))
     try:
         prompt = (settings.PROMPT_PATH.read_text()
                   .replace("{{TRANSCRIPT_PATH}}", str(transcript_path))
                   .replace("{{EPISODE_TITLE}}", video.title))
-        schema_payload = json.loads(settings.SCHEMA_PATH.read_text())
-        schema_payload.pop("$schema", None)
-        schema = json.dumps(schema_payload, separators=(",", ":"))
+        schema = settings.SCHEMA_PATH.read_text()
     except OSError as exc:
         raise RuntimeError(f"Could not read chapter prompt or schema: {exc}") from exc
-    cmd = [
-        "claude", "--print", "--safe-mode", "--no-session-persistence",
-        "--tools", "Read", "--model", os.environ.get("CLAUDE_MODEL", "sonnet"),
-        "--effort", os.environ.get("CLAUDE_EFFORT", "low"),
-        "--output-format", "json", "--json-schema", schema,
-    ]
-    try:
-        proc = subprocess.run(
-            cmd, input=prompt, text=True, capture_output=True, cwd=settings.ROOT,
-            timeout=int(os.environ.get("CLAUDE_TIMEOUT_SECONDS", "600")),
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Claude chapter generation timed out") from exc
-    if proc.returncode:
-        raise RuntimeError(f"Claude chapter generation failed: {(proc.stderr or proc.stdout).strip()}")
-    response = json.loads(proc.stdout)
-    payload = response.get("structured_output")
-    if not isinstance(payload, dict):
-        result = response.get("result")
-        payload = json.loads(result) if isinstance(result, str) else None
-    if not isinstance(payload, dict):
-        raise RuntimeError("Claude did not return structured chapter output")
-    segments = json.loads(transcript_path.read_text())
-    chapters = validate_chapters(payload.get("chapters"), transcript_duration(segments))
-    write_chapters(output_path, chapters)
-    return chapters
+    duration = transcript_duration(json.loads(transcript_path.read_text()))
+    runners = {"codex": backends.run_codex, "hermes": backends.run_hermes, "agy": backends.run_agy}
+    failures = []
+    for name in order:
+        print(f"  Generating chapters with {name}", flush=True)
+        try:
+            answer = runners[name](prompt, schema, timeout)
+            chapters = validate_chapters(backends.normalize(answer), duration)
+        except Exception as exc:
+            detail = " ".join(str(exc).split())[-500:] or type(exc).__name__
+            failures.append(f"{name}: {detail}")
+            continue
+        write_chapters(output_path, chapters)
+        print(f"  Chapters generated with {name}", flush=True)
+        return chapters
+    raise RuntimeError("; ".join(failures))
 
 
 def read_chapters(path: Path) -> tuple[list[dict[str, Any]], int]:
