@@ -1,10 +1,34 @@
 import json
+import runpy
 from pathlib import Path
 
 import pytest
 
 from vodchapters import backends, chapters, cli, pipeline, settings, transcripts, youtube
 from vodchapters.state import State
+
+
+def test_transcripts_directory_default_and_override(tmp_path, monkeypatch):
+    monkeypatch.setattr("dotenv.load_dotenv", lambda path: False)
+    monkeypatch.delenv("VODCHAPTERS_TRANSCRIPTS", raising=False)
+    monkeypatch.setenv("CHAPTERS_DATA_DIR", str(tmp_path / "data"))
+
+    defaults = runpy.run_path(settings.__file__)
+    shared = Path("~/Developer/business/ocorres/clips/transcripts").expanduser().resolve()
+    assert defaults["TRANSCRIPTS_DIR"] == shared
+    assert defaults["RESTREAM_TRANSCRIPTS_DIR"] == shared / "restream"
+
+    override = tmp_path / "transcripts"
+    monkeypatch.setenv("VODCHAPTERS_TRANSCRIPTS", str(override))
+    configured = runpy.run_path(settings.__file__)
+    assert configured["TRANSCRIPTS_DIR"] == override
+    assert configured["RESTREAM_TRANSCRIPTS_DIR"] == override / "restream"
+
+    override.mkdir()
+    configured["prepare_dirs"]()
+    assert (override / "restream").is_dir()
+    assert (tmp_path / "data" / "chapters").is_dir()
+    assert (tmp_path / "data" / "tmp").is_dir()
 
 
 def test_format_time():

@@ -79,7 +79,62 @@ Create an application in Restream's developer portal with the scopes `stream.rea
 .venv/bin/python -m vodchapters.restream --authorize
 ```
 
+Open the authorization URL printed by the command and approve access.
+
 Without Restream every video uses the audio path.
+
+### Archive Restream recordings
+
+Use `events` to list recent events newest first and `recordings` to check which files Restream has for an event. Both commands return JSON by default and accept `--text` for a table. Recording metadata includes filenames and expiry times.
+
+```bash
+.venv/bin/python -m vodchapters.restream events --limit 10
+.venv/bin/python -m vodchapters.restream recordings --event-id 25741782-c7cb-4e28-aa01-13a9d903faad
+```
+
+Run the Restream module on its own to check OAuth refresh and fetch an available transcript. Use `acquire` to archive an event by its Restream UUID. Preview the local files first.
+
+```bash
+.venv/bin/python -m vodchapters.restream acquire \
+  --event-id 25741782-c7cb-4e28-aa01-13a9d903faad \
+  --date 2026-12-15 --slug devrel-con-un-ejercito-de-agentes --plan
+```
+
+`--plan` works offline and leaves the archive untouched. It lists recordings to verify or download and cameras to verify, import or download from Restream. Omit `--plan` to check the byte count and SHA-256 of each archived file and restore missing recordings. A mismatch stops the run. Repeating the command resumes interrupted recording transfers when the server confirms the saved ETag and range. The date and slug are optional and default to the event date and a slug derived from the title for new recordings.
+
+Omit `--plan` and `acquire` also downloads each participant's isolated camera from Restream. The event recordings use the configured OAuth grant; the split cameras use the Restream session in your Chrome profile.
+
+**Split cameras from the Chrome session.** No browser is launched. `acquire` copies Chrome's cookie store — `~/Library/Application Support/Google/Chrome/Default`, or `VODCHAPTERS_CHROME_PROFILE` if set — reads only the `restream.io` rows from that throwaway copy, decrypts them in memory with the system `openssl` tool and a key it reads from the login Keychain, and keeps cookies and access tokens on the running process. Nothing but the archive is written to disk; the cron's session cache is written only by the import command below. Chrome's own cookie file is never modified.
+
+The Chrome session is opened lazily, on the first camera request, so `--plan` never touches Chrome, the Keychain or the network.
+
+macOS asks for permission the first time a run reads `Chrome Safe Storage` from the Keychain. Approve it once and choose **Always Allow** so later runs are silent. The read requires your logged-in GUI session, such as a launchd `LaunchAgent` under `gui/$UID`. In a background daemon, `security` fails with `errSecInteractionNotAllowed` (36) even for an item you already approved. `acquire` verifies or restores the event recordings and writes `masters.json` before trying the camera source. If that source is unavailable and there are no local split-camera files for the event, `acquire` prints one actionable line to stderr and exits with code `3`. The weekly runner treats code `3` as **cameras pending**.
+
+**The cache the cron uses.** The weekly run does not execute in your GUI session, so it cannot read that Keychain item (`security` exits 36 there). Import the session once from a GUI terminal — Terminal.app or a Herdr terminal — instead:
+
+```bash
+.venv/bin/python -m vodchapters.restream web-session-cache
+```
+
+That decrypts the same cookies from Chrome and writes only `refreshToken` and `refreshXsrfToken`, with their expiry, to `data/restream_web_session.json` (mode 0600). `acquire` still tries the Keychain first and falls back to this cache when the Keychain is unreadable; after a refresh it rewrites the cache when Restream rotates the refresh token. The cache holds no access token and no download URL. `web-session-cache --status` prints the cookie names and expiry without reading Chrome, the Keychain or the network. The cache *is* the cron's session: when the refresh token expires, sign in at <https://restream.io> in Chrome and rerun the import from the GUI session.
+
+If the camera source rejects the session as expired, `acquire` reports `Restream camera source authorization expired. Renew access and rerun acquire.` Sign in once at <https://restream.io> in Chrome, then rerun. When Chrome holds no Restream session at all, the message names the profile it looked at and asks you to sign in through Chrome.
+
+Cookie values, the Keychain password, access tokens and signed download URLs are never printed, logged or persisted; download URLs live in memory for the transfer only.
+
+Manual downloads still work and still win for their participant: open **Restream Storage → Recordings → Download → Split video tracks**, save that Camera MKV as `restream-split/<slug>--<participant>--camera.mkv` under the archive directory — the same event slug as `acquire`, with kebab-case participant names such as `anibal-rojas` — and rerun `acquire` with the same event arguments. It imports the local file for that participant, verifies its byte count and SHA-256, and downloads the remaining cameras from the Chrome session. A second run verifies the same files without changing the archive.
+
+Python callers can pass their own `camera_source` to `restream_archive.acquire()`; the source supplies `recordings()`, `metadata(suid)`, and `download_url(suid, file_name)`. `vodchapters.restream.WebSession` is the Chrome-backed one. The archive prefers existing local cameras and checks downloaded tracks against the source's file size.
+
+`acquire` accepts `--dest DIR`. The default is `VODCHAPTERS_RESTREAM_DEST` if set, otherwise `~/Developer/business/ocorres/clips/masters`. Keep this directory private and outside version control. The archive requires a system with `flock`, hard links and `ffprobe`.
+
+| Path under the archive | Contents |
+| --- | --- |
+| `video/` | Composite recordings and audio |
+| `restream-split/<slug>--<participant>--camera.mkv` | One camera per participant, with names like `anibal-rojas` |
+| `masters.json` | Recording metadata, file locations, sizes, checksums and camera lists |
+| `.state/<event_id>-cameras.json` | Expected camera names saved before import so a retry requires the full set |
+| `.acquire.lock` | Lock for archive updates |
 
 ### Transcription engine
 
@@ -99,8 +154,6 @@ vodchapters --batch-size 3
 vodchapters --video VIDEO_ID      # one video
 vodchapters --retry-failed        # include videos that failed before
 vodchapters status                # counts, plus every video that is not completed
-vodchapters recordings --event-id EVENT_ID    # keep one Restream master before it expires
-vodchapters recordings --allowlist events.txt # keep every named event; safe for a cron
 ```
 
 A dry run leaves the chapters in the data folder. Review or edit them there; the publishing run uses the saved file as it is.
@@ -177,32 +230,6 @@ Only `--auth` opens a browser. Any other run with a dead login exits with code 3
 
 `status` and `shift` also take `--json`. `status` opens the database read-only.
 
-### Keeping masters before Restream deletes them
-
-Restream keeps an event's recordings for about 15 days and then removes them, so an episode's
-master has to be downloaded inside that window. `vodchapters recordings` does that from the same
-Restream grant the transcripts use: it lists finished events, asks for each event's audio
-recording, gets the official presigned download URL and saves the file.
-
-```bash
-vodchapters recordings --allowlist ocorres-events.txt --out /path/to/masters
-vodchapters recordings --event-id c6644a9a-5c6e-444a-9d66-c5e2b9bfcec3 --dry-run
-```
-
-- **Only named events are touched.** Pass `--event-id`, `--allowlist FILE` (one ID per line) or
-  `RESTREAM_RECORDINGS_EVENTS`. Without one of them the command exits 2 and makes no network
-  call, so a scheduler can never quietly pull an unrelated stream from the same account.
-- **Idempotent.** Masters and their SHA-256 are recorded in `recordings.json` inside `--out`;
-  a run that finds a file with the same size downloads nothing.
-- **Expiry-aware.** A recording whose `expiresAt` has passed is reported as `expired` and is not
-  fetched.
-- **Ingest handoff.** `--ingest-command "python ingest.py"` runs that command with the saved file
-  path appended; a failure is recorded in the ledger and reported, and the master stays saved.
-- Tokens and presigned URLs are never printed and never written to the ledger.
-
-To run it on a schedule, copy the line from `scripts/restream-recordings.cron` into `crontab -e`
-(every 8 hours is enough for a 15-day retention). Keep `--out` outside the repository.
-
 ## Changing how chapters are written
 
 Edit `CHAPTER_PROMPT.md` for editorial rules, chapter title style, and what to skip. Keep the `{{TRANSCRIPT_PATH}}` and `{{EPISODE_TITLE}}` placeholders. Codex and Antigravity receive `chapter_schema.json`. The tool normalizes responses from all three backends and validates YouTube's chapter rules before saving.
@@ -214,16 +241,16 @@ To keep your own version out of git, copy it to a file ending in `.local.md`, wh
 
 ## Where things are kept
 
-Everything the tool saves is in one folder, `data/` by default and ignored by git. Set `CHAPTERS_DATA_DIR` to put it elsewhere. Copying that folder is how your videos' state moves to another machine.
+Transcripts live in the shared podcast data root at `~/Developer/business/ocorres/clips/transcripts`. Set `VODCHAPTERS_TRANSCRIPTS` to use another directory. The chapters, temporary files, state database, and Restream login live in the project's git-ignored `data/` folder by default. Set `CHAPTERS_DATA_DIR` to move those files elsewhere. The Restream recording archive has its own destination.
 
 | Path | Contents |
 | --- | --- |
-| `transcripts/VIDEO_ID.json` | The transcript as segments with start and end in seconds. |
-| `transcripts/restream/` | Restream's original transcript files. |
+| `~/Developer/business/ocorres/clips/transcripts/VIDEO_ID.json` | The transcript as segments with start and end in seconds. |
+| `~/Developer/business/ocorres/clips/transcripts/restream/` | Restream's original transcript files. |
 | `chapters/VIDEO_ID.json` | The chapters, plus `shift_seconds`, the offset `shift` has applied to them. |
 | `state.sqlite3` | One row per video: `pending`, `completed`, `failed` or `blocked`, the stage it reached, and the error. |
 | `restream_token.json` | The Restream login. |
-| `recordings/` | Episode masters downloaded from Restream, plus `recordings.json` (path, size, SHA-256, expiry). |
+| `restream_web_session.json` | The Chrome Restream session cache (0600) that the weekly run uses for split cameras. |
 
 ## Development
 
@@ -242,8 +269,8 @@ The tests use a temporary data folder and a fake YouTube client; they never cont
 | `chapters.py` | Chapter generation with fallback, validation, shifting, and formatting. |
 | `backends.py` | CLI runners, backend order, and chapter answer normalization. |
 | `youtube.py` | Channel listing and audio download with `yt-dlp`, and the YouTube Data API. |
-| `recordings.py` | Polling Restream for episode masters before they expire. |
 | `restream.py`, `auth.py` | Restream and Google logins. |
+| `restream_archive.py` | Recording verification, resumable downloads and local import of split cameras. |
 | `state.py`, `settings.py` | The progress database, and paths, constants and shared errors. |
 
 ## Limits
