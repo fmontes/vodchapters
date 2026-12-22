@@ -1,6 +1,6 @@
 # vodchapters
 
-Adds chapters to recorded livestreams on YouTube. For each video it gets a transcript, asks Claude Code to pick the chapter points, checks them against YouTube's rules and the published video, and writes them into the video description without touching the rest of it.
+Adds chapters to recorded livestreams on YouTube. For each video it gets a transcript, generates chapter points with Codex, Hermes, or Antigravity, checks them against YouTube's rules and the published video, and writes them into the chapter section of the video description.
 
 ```
 CHAPTERS
@@ -18,7 +18,7 @@ It is built to be run unattended by an agent or a scheduler: every run can repor
 For each video, newest first:
 
 1. **Transcript.** If the stream went out through [Restream](https://restream.io), its transcript is downloaded from Restream's API. Otherwise the audio is downloaded with `yt-dlp` and transcribed on your machine with Whisper.
-2. **Chapters.** The transcript goes to the Claude Code CLI with the instructions in `CHAPTER_PROMPT.md`. The answer must match `chapter_schema.json` and pass YouTube's chapter rules: first chapter at 00:00, at least three chapters, ascending times, each at least 10 seconds.
+2. **Chapters.** The tool sends the instructions in `CHAPTER_PROMPT.md` to `codex`, `hermes`, or `agy` in `CHAPTER_BACKEND` order. It uses the first answer that can be normalized to the chapter format and passes YouTube's rules. There must be at least three chapters, starting at 00:00 in ascending order, with each chapter lasting at least 10 seconds.
 3. **Publish.** The chapters are checked against the length of the published video, then written as the last section of the description under a `CHAPTERS` heading. A later run replaces that section and leaves everything above it as it was.
 
 Every step saves its result, so a transcript is never fetched twice and an interrupted run continues where it stopped.
@@ -27,7 +27,7 @@ Every step saves its result, so a transcript is never fetched twice and an inter
 
 - A Mac for local transcription; mlx-whisper needs Apple silicon. The Restream path and publishing work anywhere Python does.
 - Python 3.9 or newer, and `ffmpeg` on `PATH`.
-- The [Claude Code](https://claude.com/claude-code) CLI, `claude`, installed and logged in.
+- At least one configured chapter generation CLI. The tool looks for `codex` at `/opt/homebrew/bin/codex`, `hermes` on `PATH`, and `agy` at `~/.local/bin/agy`.
 - A Google Cloud project with the YouTube Data API v3 enabled, for publishing.
 - [Deno](https://deno.com), for the token provider that audio downloads need.
 - One transcription engine for videos without a Restream transcript: MacWhisper's `mw` CLI, or mlx-whisper, which this project can install.
@@ -232,11 +232,12 @@ Only `--auth` opens a browser. Any other run with a dead login exits with code 3
 
 ## Changing how chapters are written
 
-Edit `CHAPTER_PROMPT.md`. It holds the editorial rules: what counts as a chapter, title style, and what to skip. Keep the `{{TRANSCRIPT_PATH}}` and `{{EPISODE_TITLE}}` placeholders. The response shape and YouTube's rules are enforced separately by `chapter_schema.json` and the tool's own checks, so the prompt cannot break them.
+Edit `CHAPTER_PROMPT.md` for editorial rules, chapter title style, and what to skip. Keep the `{{TRANSCRIPT_PATH}}` and `{{EPISODE_TITLE}}` placeholders. Codex and Antigravity receive `chapter_schema.json`. The tool normalizes responses from all three backends and validates YouTube's chapter rules before saving.
 
 To keep your own version out of git, copy it to a file ending in `.local.md`, which is ignored, and point `CHAPTER_PROMPT_PATH` at it.
 
-`CLAUDE_MODEL`, `CLAUDE_EFFORT` and `CLAUDE_TIMEOUT_SECONDS` in `.env` control the Claude Code call.
+- `CHAPTER_BACKEND` selects the backend order. Leave it blank or set it to `auto` to try `codex`, `hermes`, then `agy`. Use a single name or a comma-separated list such as `hermes,agy` to choose exactly which backends to try and in what order.
+- `CHAPTER_TIMEOUT_SECONDS` sets the timeout for each backend attempt. The default is `900` seconds.
 
 ## Where things are kept
 
@@ -265,7 +266,8 @@ The tests use a temporary data folder and a fake YouTube client; they never cont
 | `cli.py` | Arguments, output, exit codes, and the `status` and `shift` commands. |
 | `pipeline.py` | Selecting videos and taking each one through transcript, chapters and publish. |
 | `transcripts.py` | Restream transcripts and the local Whisper engines. |
-| `chapters.py` | Chapter rules, generation through Claude Code, shifting and formatting. |
+| `chapters.py` | Chapter generation with fallback, validation, shifting, and formatting. |
+| `backends.py` | CLI runners, backend order, and chapter answer normalization. |
 | `youtube.py` | Channel listing and audio download with `yt-dlp`, and the YouTube Data API. |
 | `restream.py`, `auth.py` | Restream and Google logins. |
 | `restream_archive.py` | Recording verification, resumable downloads and local import of split cameras. |
