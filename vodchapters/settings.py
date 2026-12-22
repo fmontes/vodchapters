@@ -28,13 +28,11 @@ def env_path(name: str, default: Path) -> Path:
 # How to invoke this tool again, valid from any directory; used in hints to the caller.
 COMMAND = shlex.join([sys.executable, "-m", "vodchapters"])
 DATA_DIR = env_path("CHAPTERS_DATA_DIR", ROOT / "data")
-TRANSCRIPTS_DIR = DATA_DIR / "transcripts"
+TRANSCRIPTS_DIR = env_path("VODCHAPTERS_TRANSCRIPTS", Path("~/Developer/business/ocorres/clips/transcripts"))
 RESTREAM_TRANSCRIPTS_DIR = TRANSCRIPTS_DIR / "restream"
 CHAPTERS_DIR = DATA_DIR / "chapters"
 TEMP_DIR = DATA_DIR / "tmp"
 STATE_DB = DATA_DIR / "state.sqlite3"
-# Episode masters downloaded from Restream, kept outside git because they are large binaries.
-RECORDINGS_DIR = env_path("RESTREAM_RECORDINGS_DIR", DATA_DIR / "recordings")
 SCHEMA_PATH = ROOT / "chapter_schema.json"
 PROMPT_PATH = env_path("CHAPTER_PROMPT_PATH", ROOT / "CHAPTER_PROMPT.md")
 POT_PROVIDER_SERVER = env_path(
