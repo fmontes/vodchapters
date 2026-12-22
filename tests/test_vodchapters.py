@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from vodchapters import chapters, cli, pipeline, settings, transcripts, youtube
+from vodchapters import backends, chapters, cli, pipeline, settings, transcripts, youtube
 from vodchapters.state import State
 
 
@@ -37,6 +37,130 @@ def test_validate_chapters():
         chapters.validate_chapters([{**valid[0], "start_seconds": 1}, *valid[1:]], 55)
     with pytest.raises(ValueError, match="at least 10"):
         chapters.validate_chapters(valid, 45)
+
+
+@pytest.mark.parametrize("configured", [None, "", " \t ", "auto", " auto "])
+def test_backend_order_defaults(configured, monkeypatch):
+    if configured is None:
+        monkeypatch.delenv("CHAPTER_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("CHAPTER_BACKEND", configured)
+    assert backends.backend_order() == ["codex", "hermes", "agy"]
+
+
+@pytest.mark.parametrize(("configured", "expected"), [
+    (" agy, codex , hermes ", ["agy", "codex", "hermes"]),
+    ("hermes", ["hermes"]),
+])
+def test_backend_order_explicit(configured, expected, monkeypatch):
+    monkeypatch.setenv("CHAPTER_BACKEND", configured)
+    assert backends.backend_order() == expected
+
+
+@pytest.mark.parametrize("unknown", ["other", "openrouter"])
+def test_backend_order_rejects_unknown_names(unknown, monkeypatch):
+    monkeypatch.setenv("CHAPTER_BACKEND", f"codex, {unknown}")
+    with pytest.raises(RuntimeError, match=rf"{unknown}.*codex, hermes, agy"):
+        backends.backend_order()
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("", ""),
+    ("```json\n", "\n```"),
+    ("Here are the chapters {see below}:\n", "\nI used the transcript."),
+])
+def test_normalize_chapter_answers(before, after):
+    payload = {"chapters": [
+        {"start_seconds": 0, "title": " Presentación "},
+        {"timestamp": "01:23", "title": " Tema {principal} "},
+        {"start": "01:02:03", "title": "Demostración"},
+        {"time": "4000", "title": "Cierre"},
+    ]}
+    assert backends.normalize(before + json.dumps(payload) + after) == [
+        {"start_seconds": 0, "title": "Presentación"},
+        {"start_seconds": 83, "title": "Tema {principal}"},
+        {"start_seconds": 3723, "title": "Demostración"},
+        {"start_seconds": 4000, "title": "Cierre"},
+    ]
+
+
+@pytest.mark.parametrize("start", [{}, {"start_seconds": True}, {"timestamp": "00:99"}])
+def test_normalize_rejects_unusable_start(start):
+    answer = json.dumps({"chapters": [{**start, "title": "Introducción"}]})
+    with pytest.raises(ValueError, match="chapter 1 has no usable start time"):
+        backends.normalize(answer)
+
+
+@pytest.fixture
+def chapter_generation(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "PROMPT_PATH", settings.ROOT / "CHAPTER_PROMPT.md")
+    transcript = tmp_path / "transcript.json"
+    transcript.write_text(json.dumps([{"start": 0, "end": 90, "text": "Hola."}]))
+    return settings.Video("abc", "Episodio de prueba", 0, "url"), transcript, tmp_path / "abc.json"
+
+
+@pytest.mark.parametrize("first_failure", ["exception", "invalid", "timeout"])
+def test_generate_chapters_falls_back(first_failure, chapter_generation, monkeypatch):
+    monkeypatch.setenv("CHAPTER_BACKEND", "agy, hermes, codex")
+    monkeypatch.setenv("CHAPTER_TIMEOUT_SECONDS", "17")
+    video, transcript, output = chapter_generation
+    calls = []
+    valid = [
+        {"start_seconds": 0, "title": "A"},
+        {"start_seconds": 20, "title": "B"},
+        {"start_seconds": 40, "title": "C"},
+    ]
+
+    def agy(prompt, schema, timeout):
+        calls.append("agy")
+        if first_failure == "exception":
+            raise RuntimeError("runner failed")
+        if first_failure == "timeout":
+            raise TimeoutError("runner timed out")
+        return json.dumps({"chapters": [{**valid[0], "start_seconds": 1}, *valid[1:]]})
+
+    def hermes(prompt, schema, timeout):
+        calls.append("hermes")
+        assert str(transcript) in prompt and video.title in prompt
+        assert "$schema" in json.loads(schema)
+        assert timeout == 17
+        return json.dumps({"chapters": valid})
+
+    def codex(*args):
+        calls.append("codex")
+
+    monkeypatch.setattr(backends, "run_agy", agy)
+    monkeypatch.setattr(backends, "run_hermes", hermes)
+    monkeypatch.setattr(backends, "run_codex", codex)
+    assert chapters.generate_chapters(video, transcript, output) == valid
+    assert calls == ["agy", "hermes"]
+    assert chapters.read_chapters(output) == (valid, 0)
+
+
+def test_generate_chapters_reports_every_failure(chapter_generation, monkeypatch):
+    monkeypatch.setenv("CHAPTER_BACKEND", "auto")
+    monkeypatch.delenv("CHAPTER_TIMEOUT_SECONDS", raising=False)
+
+    def codex(prompt, schema, timeout):
+        assert timeout == 900
+        raise RuntimeError("codex unavailable")
+
+    def hermes(*args):
+        return "No JSON here"
+
+    def agy(*args):
+        return '{"chapters": []}'
+
+    monkeypatch.setattr(backends, "run_codex", codex)
+    monkeypatch.setattr(backends, "run_hermes", hermes)
+    monkeypatch.setattr(backends, "run_agy", agy)
+    with pytest.raises(RuntimeError) as exc:
+        chapters.generate_chapters(*chapter_generation)
+    assert str(exc.value) == (
+        "codex: codex unavailable; hermes: answer did not contain a JSON object with chapters; "
+        "agy: at least 3 chapters are required"
+    )
+    assert not chapter_generation[2].exists()
 
 
 def test_normalize_macwhisper_shapes():
